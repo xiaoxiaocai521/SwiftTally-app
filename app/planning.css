@@ -17,6 +17,11 @@
   padding: 12px;
   border-radius: 15px;
 }
+.planShortcuts .reportShortcut {
+  grid-column: 1 / -1;
+  border-top: 1px solid var(--line);
+  justify-content: flex-start;
+}
 .planShortcuts button:hover {
   background: #f4f8f1;
 }

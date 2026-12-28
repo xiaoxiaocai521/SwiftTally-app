@@ -6,6 +6,8 @@ import {
   Calculator,
   CaretRight,
   CheckCircle,
+  ClipboardText,
+  Images,
   Eye,
   EyeSlash,
   Heart,
@@ -323,6 +325,16 @@ export function PlanShortcuts({ pair }: { pair?: boolean }) {
         <span>
           <strong>{shared ? '约会心愿池' : '消费冷静期'}</strong>
           <small>{shared ? '一起选下次约会' : '想买的先放一放'}</small>
+        </span>
+        <CaretRight size={16} />
+      </button>
+      <button className="reportShortcut" onClick={() => go(shared ? 'annual-memories' : 'monthly-review')}>
+        <span className="mark">
+          {shared ? <Images size={24} weight="duotone" /> : <ClipboardText size={24} weight="duotone" />}
+        </span>
+        <span>
+          <strong>{shared ? '情侣年度回忆册' : '月末财务复盘'}</strong>
+          <small>{shared ? '回看共同回忆，制作分享卡片' : '回顾收支与目标，规划下个月'}</small>
         </span>
         <CaretRight size={16} />
       </button>

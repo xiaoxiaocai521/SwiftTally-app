@@ -16,6 +16,8 @@ export type Page =
   | 'wishes'
   | 'salary'
   | 'cooling'
+  | 'monthly-review'
+  | 'annual-memories'
   | 'inbox'
   | 'settings'
 export type Panel =

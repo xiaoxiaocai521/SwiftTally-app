@@ -10,6 +10,8 @@ import {
   CaretLeft,
   CaretRight,
   ChartBar,
+  ClipboardText,
+  Images,
   Check,
   Coins,
   Eye,
@@ -63,6 +65,12 @@ const pages = {
   wishes: dynamic(() => import('./Wishes'), { loading: Loading }),
   salary: dynamic(() => import('./Salary'), { loading: Loading }),
   cooling: dynamic(() => import('./Cooling'), { loading: Loading }),
+  'monthly-review': dynamic(() => import('./MonthlyReview').then((m) => m.MonthlyReview), {
+    loading: Loading,
+  }),
+  'annual-memories': dynamic(() => import('./AnnualMemories').then((m) => m.AnnualMemories), {
+    loading: Loading,
+  }),
 }
 const labels: Record<Page, string> = {
   home: '首页',
@@ -79,12 +87,16 @@ const labels: Record<Page, string> = {
   wishes: '约会心愿池',
   salary: '薪资计算器',
   cooling: '消费冷静期',
+  'monthly-review': '月末财务复盘',
+  'annual-memories': '情侣年度回忆册',
 }
 const plannerScope: Partial<Record<Page, Scope>> = {
   calendar: 'pair',
   wishes: 'pair',
   salary: 'personal',
   cooling: 'personal',
+  'monthly-review': 'personal',
+  'annual-memories': 'pair',
 }
 const nav: [Page, typeof House][] = [
   ['home', House],
@@ -668,11 +680,13 @@ function Navigation() {
           <>
             {button(['calendar', CalendarHeart])}
             {button(['wishes', HeartStraight])}
+            {button(['annual-memories', Images])}
           </>
         ) : (
           <>
             {button(['salary', Calculator])}
             {button(['cooling', HourglassMedium])}
+            {button(['monthly-review', ClipboardText])}
           </>
         )}
         {button(['together', Heart])}
@@ -728,22 +742,24 @@ function Header() {
             {hidden ? <EyeSlash size={21} /> : <Eye size={21} />}
           </button>
         )}
-        <div className="month">
-          <button className="icon" aria-label="上个月" onClick={() => setMonth(monthShift(month, -1))}>
-            <CaretLeft size={17} />
-          </button>
-          <button className="monthValue" aria-haspopup="dialog" onClick={() => open({ kind: 'month' })}>
-            <CalendarHeart size={22} weight="duotone" />
-            <span>
-              <span>{month.slice(0, 4)} 年 </span>
-              {Number(month.slice(5))} 月
-            </span>
-            <CaretDown size={14} />
-          </button>
-          <button className="icon" aria-label="下个月" onClick={() => setMonth(monthShift(month, 1))}>
-            <CaretRight size={17} />
-          </button>
-        </div>
+        {page !== 'monthly-review' && page !== 'annual-memories' && (
+          <div className="month">
+            <button className="icon" aria-label="上个月" onClick={() => setMonth(monthShift(month, -1))}>
+              <CaretLeft size={17} />
+            </button>
+            <button className="monthValue" aria-haspopup="dialog" onClick={() => open({ kind: 'month' })}>
+              <CalendarHeart size={22} weight="duotone" />
+              <span>
+                <span>{month.slice(0, 4)} 年 </span>
+                {Number(month.slice(5))} 月
+              </span>
+              <CaretDown size={14} />
+            </button>
+            <button className="icon" aria-label="下个月" onClick={() => setMonth(monthShift(month, 1))}>
+              <CaretRight size={17} />
+            </button>
+          </div>
+        )}
         <button className="icon bell" aria-label="消息中心" onClick={() => go('inbox')}>
           <Bell size={24} />
           {!!alerts && <i />}
