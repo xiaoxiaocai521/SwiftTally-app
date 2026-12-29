@@ -1,10 +1,21 @@
+<div align="center">
+
 # 爪爪记账 · SwiftTally
 
-一款可自行部署的中文记账应用。个人账本用于管理收入、支出、账户和预算，情侣账本用于共同记账、分摊与结算。网页适配手机和桌面浏览器，数据保存在自己的 PostgreSQL 数据库中。
+**一只猫陪你把三件事弄明白：这笔钱谁花的、这个月还能花多少、想做的事还要存多久。**
 
-[下载 0.2.3-bata](https://github.com/xiaoxiaocai521/SwiftTally-app/releases/tag/0.2.3-bata) · [快速部署](#docker-compose-快速部署) · [每日邮件备份](#每日邮件备份) · [目录说明](#目录说明)
+![Next.js](https://img.shields.io/badge/Next.js-React-black?logo=nextdotjs&logoColor=white) ![Go](https://img.shields.io/badge/Go-backend-00ADD8?logo=go&logoColor=white) ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white) ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white) ![Version](https://img.shields.io/badge/version-0.2.3--bata-orange)
 
-## 可以做什么
+[下载 0.2.3-bata](https://github.com/xiaoxiaocai521/SwiftTally-app/releases/tag/0.2.3-bata) · [项目亮点](#项目亮点) · [快速部署](#docker-compose-快速部署) · [每日邮件备份](#每日邮件备份) · [目录说明](#目录说明)
+
+</div>
+
+---
+
+
+一款可自行部署的中文记账应用。个人账本用于管理收入、支出、账户和预算，情侣账本用于共同记账、分摊与结算。网页适配手机和桌面浏览器，数据保存在自己的 PostgreSQL 数据库中，不依赖第三方记账服务。
+
+## 项目亮点
 
 - **记账与对账**　支持支出、收入、转账、还款、退款、分类统计和 CSV 导入。个人账本预设日常钱包、支付宝、微信支付，余额可稍后补录。
 - **预算与目标**　查看月度预算、固定账单、存钱进度与现金预测。自定义分类可以使用内置图标、PNG 和受限 SVG，并支持 JSON 导入导出。
@@ -25,6 +36,19 @@
 工资试算中，**到手 = 应发 − 五险个人缴费 − 公积金单边 − 个税及其他扣款**；每秒收入按到手除以工作总秒数。单边公积金按个人和单位等额缴存，**双边 = 单边 × 2**，只算受限储蓄，不计入可花现金。扣掉预计生活开销后的现金结余加上双边公积金，才是当月预计净积累。年度汇总只累加该年已保存的试算，含未来月份，不代表实际账户余额。
 
 个人试算与想买清单仅自己可见，情侣本的日历、计划、回忆和心愿双方可见。试算可沿用上月参数；实际到账后再点「按到手金额记收入」，核对金额和收款账户。更正或作废关联流水会更新规划中的实际金额，删除规划不会删除流水。
+
+## 技术架构
+
+| 层 | 技术 | 职责 |
+| --- | --- | --- |
+| 前端 | Next.js + React + TypeScript | 页面、交互与本地预览计算，适配手机与桌面浏览器 |
+| 后端 | Go | HTTP API、业务规则、后台任务、数据库迁移与邮件备份调度 |
+| 数据库 | PostgreSQL 16 | 账号、账本、流水、预算与站点设置 |
+| 缓存 | Redis 7 | 短期缓存与限流 |
+| 网关 | nginx（后端镜像内） | 同域转发页面、API 与文件访问 |
+| 接口契约 | OpenAPI + MCP 工具定义 | 见 [`contracts/`](contracts/)，API 契约版本 1.0.0 |
+
+部署时 Compose 只向主机映射网页端口，数据库与缓存不直接暴露到公网。
 
 ## Docker Compose 快速部署
 
@@ -185,3 +209,11 @@ docker compose -f docker-compose.yml -f compose.build.yml up -d --build --wait
 | [`Dockerfile`](Dockerfile) 与 [`backend/Dockerfile`](backend/Dockerfile) | 分别构建网页和后端镜像。 |
 | [`init-env.sh`](init-env.sh) 与 [`.env.example`](.env.example) | 新部署可用脚本生成密钥，或参照模板手动创建 `.env`。 |
 | [`VERSION`](VERSION) | 记录项目版本，发布镜像时用于核对 Git 标签。 |
+
+## 贡献
+
+欢迎提交 Issue 与 Pull Request。提交前请运行 `npm test`、`npm run typecheck` 与 `go -C backend test ./...`；涉及数据库结构时，请新增编号迁移脚本，不要改写已发布的迁移。Playwright 端到端测试会注册账号并写入流水，只应对隔离实例运行。
+
+## 许可证
+
+本仓库暂未声明开源许可证。在许可证补充之前，代码默认保留全部权利；如需使用、修改或分发，请先与作者确认。随附的 EasyCaptcha 组件遵循其自身的 Apache License 2.0，见 [`backend/internal/captcha/README.md`](backend/internal/captcha/README.md)。
