@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lib/pq"
 
@@ -38,6 +39,14 @@ const entrySelect = `SELECT e.book_id,e.id,e.kind,e.status,e.current_version,e.c
  AND e.current_version=r.revision WHERE r.book_id=?`
 
 func (s *Server) entryViews(r *http.Request, selection string, args ...any) ([]*EntryView, error) {
+	return s.orderedEntryViews(r, false, selection, args...)
+}
+
+func (s *Server) orderedEntryViews(r *http.Request, byAmount bool, selection string, args ...any) ([]*EntryView, error) {
+	order := "p.occurred_at DESC,p.id DESC"
+	if byAmount {
+		order = "p.amount_minor DESC," + order
+	}
 	query := `WITH page AS MATERIALIZED (` + selection + `)
  SELECT p.id,p.kind,p.status,p.current_version,p.created_at,p.origin_id,p.source,p.disputed,
  p.amount_minor,p.currency,p.occurred_at,p.category_id,p.account_id,p.to_account_id,
@@ -52,7 +61,7 @@ func (s *Server) entryViews(r *http.Request, selection string, args ...any) ([]*
     ON rv.book_id=child.book_id AND rv.entry_id=child.id AND rv.revision=child.current_version
     WHERE child.book_id=p.book_id AND child.origin_id=p.id AND child.status='posted'
     AND child.kind IN ('refund','reimbursement')),0) ELSE 0 END
- FROM page p ORDER BY p.occurred_at DESC,p.id DESC`
+ FROM page p ORDER BY ` + order
 	rows, err := s.DB.QueryContext(r.Context(), s.DB.Rebind(query), args...)
 	if err != nil {
 		return nil, err
@@ -203,6 +212,12 @@ func (s *Server) listEntries(w http.ResponseWriter, r *http.Request) {
 		args = append(args, v)
 		filterParts = append(filterParts, "category="+v)
 	}
+	if v := q.Get("category_name"); v != "" {
+		// 与本月按名称筛选保持一致：同名的收支分类、子分类都要命中。
+		query += ` AND r.category_id IN (SELECT id FROM categories WHERE book_id=? AND name=?)`
+		args = append(args, c.BookID, v)
+		filterParts = append(filterParts, "category_name="+v)
+	}
 	if v := q.Get("creator_id"); v != "" {
 		query += ` AND e.created_by = ?`
 		args = append(args, v)
@@ -214,8 +229,21 @@ func (s *Server) listEntries(w http.ResponseWriter, r *http.Request) {
 		filterParts = append(filterParts, "source="+v)
 	}
 	if v := q.Get("q"); v != "" {
-		query += ` AND (r.merchant ILIKE ? OR r.note ILIKE ?)`
-		args = append(args, "%"+v+"%", "%"+v+"%")
+		if !utf8.ValidString(v) || utf8.RuneCountInString(v) > 128 {
+			writeError(w, r, invalid("搜索内容不能超过 128 个字符"))
+			return
+		}
+		// strpos 按字面查找（含 %、_、反斜线）。退款也可通过当前账本原单的商户或编号找到，
+		// 日期和金额条件仍只限制命中流水本身，不把区间外原单一并计入。
+		query += ` AND (strpos(lower(r.merchant),lower(?))>0 OR strpos(lower(r.note),lower(?))>0
+		 OR strpos(lower(e.id),lower(?))>0
+		 OR r.category_id IN (SELECT id FROM categories WHERE book_id=? AND strpos(lower(name),lower(?))>0)
+		 OR EXISTS (SELECT 1 FROM entry_tags t WHERE t.book_id=e.book_id AND t.entry_id=e.id AND strpos(lower(t.tag),lower(?))>0)
+		 OR (e.origin_id IS NOT NULL AND EXISTS (
+		    SELECT 1 FROM entries orig JOIN entry_revisions v ON v.book_id=orig.book_id AND v.entry_id=orig.id AND v.revision=orig.current_version
+		     WHERE orig.book_id=e.book_id AND orig.id=e.origin_id AND orig.status IN ('posted','disputed')
+		       AND (strpos(lower(orig.id),lower(?))>0 OR strpos(lower(v.merchant),lower(?))>0))))`
+		args = append(args, v, v, v, c.BookID, v, v, v, v)
 		filterParts = append(filterParts, "q="+v)
 	}
 	if v := q.Get("tag"); v != "" {
@@ -255,20 +283,38 @@ func (s *Server) listEntries(w http.ResponseWriter, r *http.Request) {
 		args = append(args, end.UTC())
 		filterParts = append(filterParts, "to="+v)
 	}
-	if v, ok := parseIntQuery(r, "min_minor"); ok {
+	if q.Get("from") != "" && q.Get("to") != "" && q.Get("from") >= q.Get("to") {
+		writeError(w, r, invalid("结束日期（不含）须晚于开始日期"))
+		return
+	}
+	minimum, hasMin := parseIntQuery(r, "min_minor")
+	maximum, hasMax := parseIntQuery(r, "max_minor")
+	if q.Get("min_minor") != "" && !hasMin || q.Get("max_minor") != "" && !hasMax ||
+		minimum < 0 || maximum < 0 || minimum > 9007199254740991 || maximum > 9007199254740991 ||
+		hasMin && hasMax && minimum > maximum {
+		writeError(w, r, invalid("请核对金额范围，单位为非负整数分"))
+		return
+	}
+	if hasMin {
 		query += ` AND r.amount_minor >= ?`
-		args = append(args, v)
-		filterParts = append(filterParts, "min="+itoa64(v))
+		args = append(args, minimum)
+		filterParts = append(filterParts, "min="+itoa64(minimum))
 	}
-	if v, ok := parseIntQuery(r, "max_minor"); ok {
+	if hasMax {
 		query += ` AND r.amount_minor <= ?`
-		args = append(args, v)
-		filterParts = append(filterParts, "max="+itoa64(v))
+		args = append(args, maximum)
+		filterParts = append(filterParts, "max="+itoa64(maximum))
 	}
-
+	byAmount := q.Get("sort") == "amount_desc"
+	if byAmount {
+		filterParts = append(filterParts, "sort=amount_desc")
+	} else if v := q.Get("sort"); v != "" && v != "time_desc" {
+		writeError(w, r, invalid("不支持的流水排序方式"))
+		return
+	}
 	filterDigest := hashFilter(joinFilter(filterParts))
 
-	// 游标：按 occurred_at、id 降序
+	// 金额排序也要使用时间和稳定 ID 破除平局，翻页不能丢失同金额、同一微秒的记录。
 	cursor := q.Get("cursor")
 	if cursor != "" {
 		lastKey, appErr := decodeCursor(cursor, c.BookID, filterDigest)
@@ -276,21 +322,39 @@ func (s *Server) listEntries(w http.ResponseWriter, r *http.Request) {
 			writeError(w, r, appErr)
 			return
 		}
-		// lastKey 形如 "2026-12-17T12:20:00Z|entry_10"
+		var amount int64
+		if byAmount {
+			fields := splitN(lastKey, "|", 2)
+			n, err := strconv.ParseInt(fields[0], 10, 64)
+			if err != nil || len(fields) != 2 {
+				writeError(w, r, domain.NewError(domain.CodeCursorExpired, "金额排序游标无效"))
+				return
+			}
+			amount, lastKey = n, fields[1]
+		}
 		parts := splitN(lastKey, "|", 2)
 		t, err := store.ParseTime(parts[0])
 		if len(parts) != 2 || parts[1] == "" || err != nil {
 			writeError(w, r, domain.NewError(domain.CodeCursorExpired, "流水游标无效"))
 			return
 		}
-		query += ` AND (r.occurred_at,r.entry_id) < (?,?)`
-		args = append(args, t, parts[1])
+		if byAmount {
+			query += ` AND (r.amount_minor,r.occurred_at,r.entry_id) < (?,?,?)`
+			args = append(args, amount, t, parts[1])
+		} else {
+			query += ` AND (r.occurred_at,r.entry_id) < (?,?)`
+			args = append(args, t, parts[1])
+		}
 	}
 
-	query += ` ORDER BY r.occurred_at DESC, r.entry_id DESC LIMIT ?`
+	if byAmount {
+		query += ` ORDER BY r.amount_minor DESC, r.occurred_at DESC, r.entry_id DESC LIMIT ?`
+	} else {
+		query += ` ORDER BY r.occurred_at DESC, r.entry_id DESC LIMIT ?`
+	}
 	args = append(args, limit+1)
 
-	items, err := s.entryViews(r, query, args...)
+	items, err := s.orderedEntryViews(r, byAmount, query, args...)
 	if err != nil {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "检索流水失败"))
 		return
@@ -300,8 +364,11 @@ func (s *Server) listEntries(w http.ResponseWriter, r *http.Request) {
 		items = items[:limit]
 		out["items"] = items
 		last := items[len(items)-1]
-		out["next_cursor"] = encodeCursor(c.BookID, filterDigest,
-			last.Data["occurred_at"].(string)+"|"+last.ID)
+		lastKey := last.Data["occurred_at"].(string) + "|" + last.ID
+		if byAmount {
+			lastKey = itoa64(last.Data["amount_minor"].(int64)) + "|" + lastKey
+		}
+		out["next_cursor"] = encodeCursor(c.BookID, filterDigest, lastKey)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -947,6 +1014,17 @@ func (s *Server) restoreEntry(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type refundInput struct {
+	AmountMinor    int64    `json:"amount_minor"`
+	Currency       string   `json:"currency"`
+	OccurredAt     string   `json:"occurred_at"`
+	Note           string   `json:"note,omitempty"`
+	Tags           []string `json:"tags,omitempty"`
+	AttachmentIDs  []string `json:"attachment_ids,omitempty"`
+	AccountID      string   `json:"account_id,omitempty"`
+	RefundMemberID string   `json:"refund_member_id,omitempty"`
+}
+
 func (s *Server) refundEntry(w http.ResponseWriter, r *http.Request) {
 	sess, appErr := s.requireMutation(r)
 	if appErr != nil {
@@ -963,69 +1041,67 @@ func (s *Server) refundEntry(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, appErr)
 		return
 	}
-	var in struct {
-		AmountMinor    int64    `json:"amount_minor"`
-		Currency       string   `json:"currency"`
-		OccurredAt     string   `json:"occurred_at"`
-		Note           string   `json:"note,omitempty"`
-		Tags           []string `json:"tags,omitempty"`
-		AttachmentIDs  []string `json:"attachment_ids,omitempty"`
-		AccountID      string   `json:"account_id,omitempty"`
-		RefundMemberID string   `json:"refund_member_id,omitempty"`
-	}
+	var in refundInput
 	raw, appErr := readBodyInto(r, &in)
 	if appErr != nil {
 		writeError(w, r, appErr)
 		return
 	}
-	if err := domain.ValidatePositiveAmount(in.AmountMinor); err != nil {
-		writeError(w, r, domain.ErrValidation("退款金额必须为正整数分").
-			WithField("/amount_minor", "POSITIVE", "金额必须为正"))
-		return
-	}
-	if c.IsPair() && (in.AccountID != "" || in.RefundMemberID == "") {
-		writeError(w, r, domain.ErrValidation("共同退款请指定收款人，不可关联私人账户"))
-		return
-	}
-	occurredAt, err := store.ParseTime(in.OccurredAt)
-	if err != nil {
-		writeError(w, r, domain.ErrValidation("occurred_at 须为 RFC 3339 时间戳").
-			WithField("/occurred_at", "FORMAT", "时间格式错误"))
-		return
-	}
-	if in.Currency == "" {
-		in.Currency = "CNY"
-	}
-
 	tx, scope := s.beginVersionedChange(w, r, sess, c, raw)
 	if tx == nil {
 		return
 	}
 	defer tx.Rollback()
 
+	receipt, appErr := writeRefund(r, tx, c, PathParam(r, "entry_id"), &expected, in, "web")
+	if appErr != nil {
+		writeError(w, r, appErr)
+		return
+	}
+	response, err := json.Marshal(receipt)
+	if err != nil || tx.FinishIdempotency(r.Context(), scope, http.StatusCreated, response, receipt.ID) != nil || tx.Commit() != nil {
+		writeError(w, r, unavailable())
+		return
+	}
+	writeJSON(w, http.StatusCreated, receipt)
+}
+
+// 导入和单笔退款共用原单锁、可退上限、分类、账户变动和审计。导入在同一账本事务内解析原单。
+func writeRefund(r *http.Request, tx *store.Tx, c service.Context, entryID string, expected *int64, in refundInput, source string) (*service.Receipt, *domain.AppError) {
+	if err := domain.ValidatePositiveAmount(in.AmountMinor); err != nil {
+		return nil, domain.ErrValidation("退款金额必须为正整数分").
+			WithField("/amount_minor", "POSITIVE", "金额必须为正")
+	}
+	if c.IsPair() && (in.AccountID != "" || in.RefundMemberID == "") {
+		return nil, domain.ErrValidation("共同退款请指定收款人，不可关联私人账户")
+	}
+	occurredAt, err := store.ParseTime(in.OccurredAt)
+	if err != nil {
+		return nil, domain.ErrValidation("occurred_at 须为 RFC 3339 时间戳").
+			WithField("/occurred_at", "FORMAT", "时间格式错误")
+	}
+	if in.Currency == "" {
+		in.Currency = "CNY"
+	}
+
 	// 锁原消费单
-	entryID := PathParam(r, "entry_id")
 	var kind, status string
 	var currentVersion int64
 	if err := tx.QueryRow(r.Context(),
 		`SELECT kind, status, current_version FROM entries
 		  WHERE book_id = ? AND id = ? FOR UPDATE`, c.BookID, entryID).
 		Scan(&kind, &status, &currentVersion); err != nil {
-		writeError(w, r, domain.ErrNotVisible("原单不存在"))
-		return
+		return nil, domain.ErrNotVisible("原单不存在")
 	}
 	if kind != "expense" {
-		writeError(w, r, domain.ErrValidation("只有支出流水可以退款").
-			WithField("", "NOT_EXPENSE", "原单不是支出"))
-		return
+		return nil, domain.ErrValidation("只有支出流水可以退款").
+			WithField("", "NOT_EXPENSE", "原单不是支出")
 	}
 	if status != "posted" {
-		writeError(w, r, domain.NewError(domain.CodeDependencyConflict, "原单状态不可退款"))
-		return
+		return nil, domain.NewError(domain.CodeDependencyConflict, "原单状态不可退款")
 	}
-	if currentVersion != expected {
-		writeError(w, r, domain.ErrVersionConflict("原单已被更新，请核对后重试", currentVersion))
-		return
+	if expected != nil && currentVersion != *expected {
+		return nil, domain.ErrVersionConflict("原单已被更新，请核对后重试", currentVersion)
 	}
 
 	var origAmount int64
@@ -1035,8 +1111,7 @@ func (s *Server) refundEntry(w http.ResponseWriter, r *http.Request) {
 		  WHERE book_id = ? AND entry_id = ? AND revision = ?`,
 		c.BookID, entryID, currentVersion).
 		Scan(&origAmount, &origCategoryID, &origAccountID); err != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "读取原单失败"))
-		return
+		return nil, domain.NewError(domain.CodeTemporary, "读取原单失败")
 	}
 
 	// 可退上限 = 原金额 − 累计退款 − 累计报销回款（事务内锁定后计算）
@@ -1049,8 +1124,7 @@ func (s *Server) refundEntry(w http.ResponseWriter, r *http.Request) {
 		    AND e.kind IN ('refund', 'reimbursement')
 		    AND r.revision = e.current_version`,
 		c.BookID, entryID).Scan(&refunded); err != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "计算可退余量失败"))
-		return
+		return nil, domain.NewError(domain.CodeTemporary, "计算可退余量失败")
 	}
 	refundable := origAmount - refunded
 	if refundable < 0 {
@@ -1058,10 +1132,9 @@ func (s *Server) refundEntry(w http.ResponseWriter, r *http.Request) {
 	}
 	// 验收 T04：可退 249，同时提交两个退款 150，仅一个成功
 	if in.AmountMinor > refundable {
-		writeError(w, r, domain.NewError(domain.CodeRefundTooLarge,
+		return nil, domain.NewError(domain.CodeRefundTooLarge,
 			"退款超过可退上限").
-			WithLimit("/amount_minor", "REFUND_TOO_LARGE", "超过可退余量", refundable))
-		return
+			WithLimit("/amount_minor", "REFUND_TOO_LARGE", "超过可退余量", refundable)
 	}
 
 	// 写退款流水：按到账日冲回原分类
@@ -1069,10 +1142,9 @@ func (s *Server) refundEntry(w http.ResponseWriter, r *http.Request) {
 	if _, err := tx.Exec(r.Context(),
 		`INSERT INTO entries (id, book_id, kind, status, current_version, source,
 		                      origin_id, created_at, created_by, version)
-		 VALUES (?, ?, 'refund', 'posted', 1, 'web', ?, ?, ?, 1)`,
-		refundID, c.BookID, entryID, store.Now(), sess.UserID); err != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "写退款流水失败"))
-		return
+		 VALUES (?, ?, 'refund', 'posted', 1, ?, ?, ?, ?, 1)`,
+		refundID, c.BookID, source, entryID, store.Now(), tx.Actor()); err != nil {
+		return nil, domain.NewError(domain.CodeTemporary, "写退款流水失败")
 	}
 	revID := store.NewID("rev")
 	accountID := in.AccountID
@@ -1085,14 +1157,12 @@ func (s *Server) refundEntry(w http.ResponseWriter, r *http.Request) {
 		                              note, created_at, created_by)
 		 VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		revID, c.BookID, refundID, in.AmountMinor, in.Currency, occurredAt,
-		origCategoryID, nullStr(accountID), in.Note, store.Now(), sess.UserID); err != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "写退款版本失败"))
-		return
+		origCategoryID, nullStr(accountID), in.Note, store.Now(), tx.Actor()); err != nil {
+		return nil, domain.NewError(domain.CodeTemporary, "写退款版本失败")
 	}
 	if c.IsPair() {
 		if issue := service.WriteRefundSplits(r.Context(), tx, c.BookID, entryID, revID, in.RefundMemberID, in.AmountMinor, refunded); issue != nil {
-			writeError(w, r, issue)
-			return
+			return nil, issue
 		}
 	}
 	if accountID != "" {
@@ -1102,8 +1172,7 @@ func (s *Server) refundEntry(w http.ResponseWriter, r *http.Request) {
 			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
 			store.NewID("mov"), c.BookID, revID, accountID, in.AmountMinor,
 			occurredAt, store.Now()); err != nil {
-			writeError(w, r, domain.NewError(domain.CodeTemporary, "写退款变动失败"))
-			return
+			return nil, domain.NewError(domain.CodeTemporary, "写退款变动失败")
 		}
 		// 退回借贷账户时按实际抵扣本金恢复额度
 		var class string
@@ -1114,25 +1183,21 @@ func (s *Server) refundEntry(w http.ResponseWriter, r *http.Request) {
 				`UPDATE accounts SET used_principal_minor = used_principal_minor - ?
 				  WHERE book_id = ? AND id = ?`,
 				in.AmountMinor, c.BookID, accountID); err != nil {
-				writeError(w, r, domain.NewError(domain.CodeTemporary, "恢复额度失败"))
-				return
+				return nil, domain.NewError(domain.CodeTemporary, "恢复额度失败")
 			}
 		}
 	}
 
 	seq, err := tx.NextBookSeq(r.Context())
 	if err != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "递增账本序号失败"))
-		return
+		return nil, domain.NewError(domain.CodeTemporary, "递增账本序号失败")
 	}
 	if err := tx.WriteAudit(r.Context(), "entry.refund", refundID, "ok",
 		map[string]any{"origin_id": entryID, "amount_minor": in.AmountMinor}); err != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "写审计失败"))
-		return
+		return nil, domain.NewError(domain.CodeTemporary, "写审计失败")
 	}
 	if err := tx.AppendChange(r.Context(), seq, "entry", refundID, "created", nil); err != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "写变更记录失败"))
-		return
+		return nil, domain.NewError(domain.CodeTemporary, "写变更记录失败")
 	}
 	receipt := service.Receipt{
 		ID: refundID, Status: "posted", Version: 1, BookSeq: seq,
@@ -1141,12 +1206,7 @@ func (s *Server) refundEntry(w http.ResponseWriter, r *http.Request) {
 	if accountID != "" {
 		receipt.Impact.AccountDeltaMinor = &in.AmountMinor
 	}
-	response, err := json.Marshal(receipt)
-	if err != nil || tx.FinishIdempotency(r.Context(), scope, http.StatusCreated, response, refundID) != nil || tx.Commit() != nil {
-		writeError(w, r, unavailable())
-		return
-	}
-	writeJSON(w, http.StatusCreated, receipt)
+	return &receipt, nil
 }
 
 func (s *Server) postReimbursement(w http.ResponseWriter, r *http.Request) {

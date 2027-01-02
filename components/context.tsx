@@ -1,8 +1,9 @@
 import { createContext, useContext } from 'react'
-import type { Book, Item, Entry, summary, Bill, Account, Plan } from '@/lib/ledger'
+import type { Book, Item, Entry, summary, Bill, Account } from '@/lib/ledger'
 import type { Space, Scope } from '@/lib/data'
 import type { Index } from '@/lib/remote'
 import type { Person } from '@/lib/api'
+import type { PlannerRow } from '@/lib/planner'
 export type Page =
   | 'home'
   | 'entries'
@@ -16,6 +17,9 @@ export type Page =
   | 'wishes'
   | 'salary'
   | 'cooling'
+  | 'reviews'
+  | 'trips'
+  | 'yearbook'
   | 'inbox'
   | 'settings'
 export type Panel =
@@ -24,14 +28,17 @@ export type Panel =
   | { kind: 'goal' | 'forecast' | 'reserve'; id: string; take?: boolean }
   | { kind: 'account'; account?: Account }
   | { kind: 'bill'; bill: Bill }
+  | { kind: 'createGoal'; wish?: PlannerRow<'date'> }
+  | { kind: 'coolReserve'; item: PlannerRow<'cool'> }
   | {
       kind:
         | 'book'
         | 'month'
         | 'templates'
+        | 'receipt'
+        | 'catHome'
         | 'budget'
         | 'rule'
-        | 'createGoal'
         | 'import'
         | 'createPair'
         | 'joinPair'
@@ -65,7 +72,6 @@ type Context = {
   close: () => void
   panel: Panel | null
   notify: (message: string) => void
-  savePlan: (id: string, plan: Plan) => void
   setPreference: (key: 'decorations' | 'assistant' | 'reminders') => void
   /** 当前账本的 ID 映射与版本号，用于取 If-Match 与资源 ID。 */
   index: Index

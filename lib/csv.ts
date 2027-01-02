@@ -1,4 +1,5 @@
 import Papa from 'papaparse'
+import type { ImportBatch, ImportRow } from './api'
 import { cents, id, saveEntry, shiftDay, types, type Book, type Item, type Kind } from './ledger'
 export const headings = [
   '事件号',
@@ -23,8 +24,13 @@ export function parse(text: string) {
   return { headers: parsed.data[index], rows: parsed.data.slice(index + 1) }
 }
 export function preview(book: Book, rows: string[][], columns: number[], now: string) {
+  return previewRows(book, rows, columns, now, false)
+}
+function previewRows(book: Book, rows: string[][], columns: number[], now: string, byAccount: boolean) {
   const existing = new Map(book.entries.filter((e) => e.status !== '已作废').map((e) => [e.id, e]))
-  const signature = (e: Item) => JSON.stringify([e.amount, e.kind, e.time, e.title])
+  // 账本流水 ID 全局唯一，外部 CSV 事件号则只在同一来源账户内唯一。
+  const pending = new Map<string, Item>()
+  const signature = (e: Item) => JSON.stringify([byAccount && e.account, e.amount, e.kind, e.time, e.title])
   const matches = new Set(Array.from(existing.values(), signature))
   return rows.map((line, i) => {
     const values = columns.map((c) => line[c]?.trim() || '')
@@ -65,7 +71,8 @@ export function preview(book: Book, rows: string[][], columns: number[], now: st
         source: 'CSV',
         status: time > now ? '待发生' : undefined,
       }
-      const before = existing.get(key)
+      const rowKey = byAccount ? JSON.stringify([account, entry.id]) : entry.id
+      const before = existing.get(key) ?? pending.get(rowKey)
       if (before) {
         const same =
           before.time === time &&
@@ -84,13 +91,68 @@ export function preview(book: Book, rows: string[][], columns: number[], now: st
         result.reason = suspect ? '疑似重复' : '待发生'
       } else result.select = true
       result.entry = entry
-      existing.set(entry.id, entry)
+      pending.set(rowKey, entry)
     } catch (err) {
       result.reason = (err as Error).message
     }
     return result
   })
 }
+// 批量导入只能表达通用 CSV 里有完整字段的类型。其余类型保留在预览中，不能按支出兜底。
+const importKinds: Partial<Record<Kind, ImportRow['kind']>> = {
+  支出: 'expense',
+  收入: 'income',
+  转账: 'transfer',
+  退款: 'refund',
+}
+export function importPreview(...args: Parameters<typeof preview>) {
+  return previewRows(...args, true).map((row) => {
+    const e = row.entry
+    if (!e) return { ...row, input: null }
+    const kind = importKinds[e.kind]
+    let reason = ''
+    if (!kind) reason = e.kind + '待核对，请手动记账'
+    else if (kind === 'refund' && !e.origin) reason = '退款缺少原事件号，待核对'
+    else if (kind === 'transfer' && !e.to) reason = '转账缺少转入账户，待核对'
+    else if (e.status === '待发生') reason = '待发生，暂不入账'
+    if (reason) return { ...row, reason, select: false, input: null }
+    const input: ImportRow = {
+      row_no: row.index + 1,
+      occurred_at: e.time + ':00+08:00',
+      kind,
+      amount_minor: e.amount,
+      account_name: e.account,
+      to_account_name: e.to,
+      category_name: e.category || undefined,
+      merchant: e.title,
+      external_id: e.id,
+      original_external_id: e.origin,
+    }
+    return { ...row, input }
+  })
+}
+
+export function importResult(preview: ImportBatch, result: ImportBatch, fileRows: number) {
+  const requested = (preview.rows ?? []).filter((row) => row.state === 'ready')
+  const rows = new Map((result.rows ?? []).map((row) => [row.row_no, row]))
+  const failures = requested
+    .filter((row) => rows.get(row.row_no)?.state !== 'posted')
+    .map(({ row_no }) => '第 ' + row_no + ' 行：' + (rows.get(row_no)?.message || '未确认入账'))
+  const posted = requested.length - failures.length
+  const skipped = fileRows - requested.length
+  const partial = result.state === 'partial' || failures.length > 0
+  const message =
+    (partial ? (posted ? '部分导入' : '导入未完成') : '导入完成') +
+    '：成功 ' +
+    posted +
+    ' 条，跳过 ' +
+    skipped +
+    ' 条，失败 ' +
+    failures.length +
+    ' 条'
+  return { posted, partial, failures, message }
+}
+
 export function commit(b: Book, items: Item[], batch: string) {
   for (const e of [...items].sort((a, b) => Number(!!a.origin) - Number(!!b.origin))) {
     for (const name of [e.account, e.to])

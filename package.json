@@ -1,8 +1,10 @@
 {
   "name": "swifttally",
-  "version": "0.2.3-bata",
+  "version": "0.2.4",
   "private": true,
   "scripts": {
+    "predev": "node scripts/prepare-ocr.mjs",
+    "prebuild": "node scripts/prepare-ocr.mjs",
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
@@ -12,11 +14,13 @@
   },
   "dependencies": {
     "@phosphor-icons/react": "^2.1.10",
+    "@tesseract.js-data/chi_sim": "1.0.0",
     "lunar-typescript": "1.8.8",
     "next": "^16.5.3",
     "papaparse": "^5.7.2",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "tesseract.js": "6.0.1"
   },
   "devDependencies": {
     "@playwright/test": "^1.66.0",

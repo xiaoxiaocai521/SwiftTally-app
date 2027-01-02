@@ -1,4 +1,5 @@
 node_modules
+public/ocr-v6/
 .env*
 **/.env*
 .github

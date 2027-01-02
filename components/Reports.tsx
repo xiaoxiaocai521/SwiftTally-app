@@ -668,6 +668,16 @@ export function Insights() {
           <h2>收支分析</h2>
           <More onClick={() => go('entries')}>查流水</More>
         </div>
+        <div className="flex flex-wrap gap-2">
+          <button className="soft flex-1" onClick={() => go('yearbook')}>
+            年度回顾
+          </button>
+          {!book.shared && (
+            <button className="soft flex-1" onClick={() => go('reviews')}>
+              买后回访
+            </button>
+          )}
+        </div>
         <div className="notice">
           <small>{book.shared ? '共同净支出' : '本月结余'}</small>
           <h2 className="mt-2">{money(book.shared ? r.spent : r.earned - r.spent)}</h2>

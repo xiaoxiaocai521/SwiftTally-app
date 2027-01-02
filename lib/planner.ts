@@ -34,6 +34,7 @@ export type PlannerRow<K extends keyof Data = keyof Data> = {
     author_id: string
     likes: string[]
     entries: PlannerEntry[]
+    goal_id?: string
     data: Data[P]
   }
 }[K]

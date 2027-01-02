@@ -133,9 +133,35 @@ func (s *Server) previewImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 先预检原单，支持按时间倒序导出的 CSV。相似项不能替代原事件号。
+	sort.SliceStable(in.Rows, func(i, j int) bool {
+		return in.Rows[i].Kind != "refund" && in.Rows[j].Kind == "refund"
+	})
+	type eventKey struct{ account, id string }
+	pendingExpenses := map[eventKey]bool{}
+	external := map[eventKey]bool{}
+	accounts := map[string]string{}
 	for _, row := range in.Rows {
 		state := "ready"
 		message := ""
+		// 通用 CSV 可能含多个账户。来源在预检时按行固定，提交时不再使用首行的账户。
+		account := in.SourceAccountID
+		if in.Source == "csv" && account == "" && row.AccountName != "" {
+			var known bool
+			if account, known = accounts[row.AccountName]; !known {
+				err := tx.QueryRow(r.Context(), `SELECT id FROM accounts WHERE book_id=? AND name=? AND archived_at IS NULL`,
+					c.BookID, row.AccountName).Scan(&account)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					writeError(w, r, unavailable())
+					return
+				}
+				accounts[row.AccountName] = account
+			}
+			if account == "" {
+				state, message = "review", "找不到对应账户："+row.AccountName
+			}
+		}
+		key := eventKey{account, row.ExternalID}
 		// 必填校验
 		switch {
 		case row.OccurredAt == "":
@@ -144,7 +170,12 @@ func (s *Server) previewImport(w http.ResponseWriter, r *http.Request) {
 			state, message = "invalid", "缺少收支方向"
 		case row.AmountMinor == nil || *row.AmountMinor <= 0:
 			state, message = "invalid", "金额必须为正整数分"
+		case row.ExternalID != "" && external[key]:
+			state, message = "duplicate", "同一文件内事件号重复"
+		case row.Kind != "expense" && row.Kind != "income" && row.Kind != "transfer" && row.Kind != "refund":
+			state, message = "review", "该类型需要补充信息，请手动记账"
 		}
+		external[key] = true
 		if state == "ready" {
 			if _, err := store.ParseTime(row.OccurredAt); err != nil {
 				state, message = "invalid", "发生时间格式错误"
@@ -157,48 +188,47 @@ func (s *Server) previewImport(w http.ResponseWriter, r *http.Request) {
 			err := tx.QueryRow(r.Context(),
 				`SELECT entry_id FROM import_rows
 				  WHERE book_id = ? AND origin = ? AND source_account = ?
-				    AND external_event_id = ? AND state = 'posted'
+				    AND external_event_id = ? AND state IN ('posted','blocked')
 				  UNION ALL
 				 SELECT id FROM entries WHERE book_id = ? AND id = ? AND status IN ('posted','disputed')
 				  LIMIT 1`,
-				c.BookID, in.Source, in.SourceAccountID, row.ExternalID, c.BookID, row.ExternalID).Scan(&existing)
+				c.BookID, in.Source, account, row.ExternalID, c.BookID, row.ExternalID).Scan(&existing)
 			if err == nil && existing != "" {
 				state, message, dupID = "duplicate", "来源事件号已导入", existing
 			}
 		}
-		// 相似项：同金额同日期同商户
+		// 转账和退款的用途写入 note，重复导入无外部编号的文件时也要核对。
 		if state == "ready" && row.AmountMinor != nil {
 			var similar string
 			err := tx.QueryRow(r.Context(),
 				`SELECT e.id FROM entries e
 				   JOIN entry_revisions rv ON rv.entry_id = e.id AND rv.book_id = e.book_id
 				                         AND rv.revision = e.current_version
-				  WHERE e.book_id = ? AND e.status = 'posted'
-				    AND rv.amount_minor = ? AND rv.merchant = ?
+				   JOIN accounts a ON a.book_id=e.book_id AND a.id=rv.account_id AND a.name=?
+				  WHERE e.book_id = ? AND e.status = 'posted' AND e.kind = ?
+				    AND rv.amount_minor = ?
+				    AND CASE WHEN e.kind IN ('refund','transfer') THEN rv.note ELSE rv.merchant END = ?
 				    AND rv.occurred_at = ?
 				  LIMIT 1`,
-				c.BookID, *row.AmountMinor, row.Merchant,
+				row.AccountName, c.BookID, row.Kind, *row.AmountMinor, row.Merchant,
 				mustParseTime(row.OccurredAt)).Scan(&similar)
 			if err == nil && similar != "" {
 				state, message, dupID = "duplicate", "存在相似流水，请确认", similar
 			}
 		}
-		// 原单映射：回款须能找到原单
-		if state == "ready" && row.OriginalExternalID != "" {
-			var origEntry string
-			err := tx.QueryRow(r.Context(),
-				`SELECT entry_id FROM import_rows
-				  WHERE book_id = ? AND origin = ? AND source_account = ?
-				    AND external_event_id = ? AND state = 'posted'
-				  LIMIT 1`,
-				c.BookID, in.Source, in.SourceAccountID, row.OriginalExternalID).Scan(&origEntry)
-			if err != nil || origEntry == "" {
-				state, message = "review", "找不到原单，需人工确认"
+		if state == "ready" {
+			switch {
+			case row.AccountName == "" || row.Kind == "transfer" && row.ToAccountName == "":
+				state, message = "review", "缺少资金账户"
+			case (row.Kind == "expense" || row.Kind == "income") && row.CategoryName == "":
+				state, message = "review", "收支须指定分类"
+			case row.Kind == "refund" && !pendingExpenses[eventKey{account, row.OriginalExternalID}]:
+				if _, issue := importOriginal(r, tx, c.BookID, in.Source, account, row.OriginalExternalID); issue != nil {
+					state, message = "review", issue.Message
+				}
+			case row.Kind == "expense" && row.ExternalID != "":
+				pendingExpenses[key] = true
 			}
-		}
-		// 已识别还款须补齐期次分配
-		if state == "ready" && row.Kind == "repayment" {
-			state, message = "review", "还款须补齐期次分配"
 		}
 
 		payload := map[string]any{
@@ -213,7 +243,7 @@ func (s *Server) previewImport(w http.ResponseWriter, r *http.Request) {
 			                          external_event_id, fingerprint, state, entry_id,
 			                          error_message, payload)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			store.NewID("imr"), batchID, c.BookID, row.RowNo, in.Source, in.SourceAccountID,
+			store.NewID("imr"), batchID, c.BookID, row.RowNo, in.Source, account,
 			nullStr(row.ExternalID), rowFingerprint(row), state, nullStr(dupID),
 			nullStr(message), marshalJSONString(payload)); err != nil {
 			writeError(w, r, domain.NewError(domain.CodeTemporary, "保存导入行失败"))
@@ -256,14 +286,47 @@ func mustParseTime(v string) time.Time {
 	return t.UTC()
 }
 
-// loadBatchView 装配批次与行状态。
+// importOriginal 只关联当前账本有效的支出。新导入原单的流水 ID 要到入账时才能确定。
+func importOriginal(r *http.Request, tx *store.Tx, book, source, account, external string) (string, *domain.AppError) {
+	if external == "" {
+		return "", domain.ErrValidation("退款缺少原事件号")
+	}
+	var id string
+	var count int
+	// 旧客户端会把首行账户写到整批。外部号要再核对实际付款账户，账本流水 ID 则可直接定位。
+	err := tx.QueryRow(r.Context(), `SELECT count(*),COALESCE(min(e.id),'') FROM entries e
+	    JOIN entry_revisions v ON v.book_id=e.book_id AND v.entry_id=e.id AND v.revision=e.current_version
+	    WHERE e.book_id=? AND e.kind='expense' AND e.status='posted'
+	      AND (e.id=? OR EXISTS (SELECT 1 FROM import_rows i WHERE i.book_id=e.book_id AND i.entry_id=e.id
+	          AND i.origin=? AND i.source_account=? AND i.external_event_id=? AND i.state IN ('posted','blocked')
+	          AND (i.origin<>'csv' OR i.source_account='' OR i.source_account=v.account_id)))`,
+		book, external, source, account, external).Scan(&count, &id)
+	if err != nil {
+		return "", unavailable()
+	}
+	if count != 1 {
+		return "", domain.ErrValidation("未找到唯一有效的支出原单，需人工核对")
+	}
+	return id, nil
+}
+
 func (s *Server) loadBatchView(r *http.Request, c service.Context, batchID string) (map[string]any, *domain.AppError) {
+	tx, err := s.DB.BeginLedgerTx(r.Context(), c.BookID, c.UserID)
+	if err != nil {
+		return nil, unavailable()
+	}
+	defer tx.Rollback()
+	return batchView(r, tx, batchID)
+}
+
+// 提交回执只计算真正入账的行，不把跳过或失败的金额加进去。
+func batchView(r *http.Request, tx *store.Tx, batchID string) (map[string]any, *domain.AppError) {
 	var id, state, source string
 	var version int64
 	var expires time.Time
-	err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
+	err := tx.QueryRow(r.Context(),
 		`SELECT id, state, source, version, expires_at FROM import_batches
-		  WHERE book_id = ? AND id = ?`), c.BookID, batchID).
+		  WHERE book_id = ? AND id = ?`, tx.BookID(), batchID).
 		Scan(&id, &state, &source, &version, &expires)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -271,9 +334,10 @@ func (s *Server) loadBatchView(r *http.Request, c service.Context, batchID strin
 		}
 		return nil, domain.NewError(domain.CodeTemporary, "读取导入批次失败")
 	}
-	rows, err := s.DB.QueryContext(r.Context(), s.DB.Rebind(
-		`SELECT row_no, state, entry_id, error_message FROM import_rows
-		  WHERE batch_id = ? ORDER BY row_no ASC`), batchID)
+	rows, err := tx.Query(r.Context(),
+		`SELECT row_no, state, entry_id, error_message, COALESCE(payload->>'kind',''),
+		        CASE WHEN payload->>'merged'='true' THEN 0 ELSE COALESCE((payload->>'amount_minor')::bigint,0) END FROM import_rows
+		  WHERE batch_id = ? ORDER BY row_no ASC`, batchID)
 	if err != nil {
 		return nil, domain.NewError(domain.CodeTemporary, "读取导入行失败")
 	}
@@ -282,10 +346,21 @@ func (s *Server) loadBatchView(r *http.Request, c service.Context, batchID strin
 	var income, expense int64
 	for rows.Next() {
 		var rowNo int
-		var rstate string
+		var rstate, kind string
+		var amount int64
 		var entryID, msg sql.NullString
-		if err := rows.Scan(&rowNo, &rstate, &entryID, &msg); err != nil {
+		if err := rows.Scan(&rowNo, &rstate, &entryID, &msg, &kind, &amount); err != nil {
 			return nil, domain.NewError(domain.CodeTemporary, "读取导入行失败")
+		}
+		if rstate == "posted" || rstate == "blocked" || (state == "preview" && rstate == "ready") {
+			switch kind {
+			case "income":
+				income += amount
+			case "expense":
+				expense += amount
+			case "refund":
+				expense -= amount
+			}
 		}
 		f := map[string]any{"row_no": rowNo, "state": rstate}
 		if entryID.Valid {
@@ -296,15 +371,9 @@ func (s *Server) loadBatchView(r *http.Request, c service.Context, batchID strin
 		}
 		findings = append(findings, f)
 	}
-	// 汇总金额：只统计 ready 与 posted 的行
-	var inc, exp sql.NullInt64
-	_ = s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-		`SELECT
-		   COALESCE(SUM(CASE WHEN payload->>'kind' = 'income' THEN (payload->>'amount_minor')::bigint ELSE 0 END), 0),
-		   COALESCE(SUM(CASE WHEN payload->>'kind' = 'expense' THEN (payload->>'amount_minor')::bigint ELSE 0 END), 0)
-		 FROM import_rows WHERE batch_id = ? AND state IN ('ready', 'posted')`),
-		batchID).Scan(&inc, &exp)
-	income, expense = inc.Int64, exp.Int64
+	if rows.Err() != nil {
+		return nil, unavailable()
+	}
 
 	out := map[string]any{
 		"id": id, "version": version, "state": state,
@@ -369,16 +438,25 @@ func (s *Server) commitImport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, appErr)
 		return
 	}
-	var in struct {
-		Rows []struct {
-			RowNo           int             `json:"row_no"`
-			Action          string          `json:"action"`
-			ReplaceWith     json.RawMessage `json:"replace_with,omitempty"`
-			ExistingEntryID string          `json:"existing_entry_id,omitempty"`
-		} `json:"rows"`
+	type action struct {
+		RowNo           int             `json:"row_no"`
+		Action          string          `json:"action"`
+		ReplaceWith     json.RawMessage `json:"replace_with,omitempty"`
+		ExistingEntryID string          `json:"existing_entry_id,omitempty"`
+		input           importRow
+		state           string
+		account         string
 	}
-	if _, appErr := readBodyInto(r, &in); appErr != nil {
+	var in struct {
+		Rows []action `json:"rows"`
+	}
+	raw, appErr := readBodyInto(r, &in)
+	if appErr != nil {
 		writeError(w, r, appErr)
+		return
+	}
+	if len(in.Rows) > maxImportRows {
+		writeError(w, r, domain.ErrValidation("每批最多 500 行"))
 		return
 	}
 	if len(in.Rows) == 0 {
@@ -409,14 +487,20 @@ func (s *Server) commitImport(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	ctx := r.Context()
+	tx, scope := s.beginVersionedChange(w, r, sess, c, raw)
+	if tx == nil {
+		return
+	}
+	defer tx.Rollback()
 	batchID := PathParam(r, "batch_id")
-	var owner, bstate string
+	var owner, bstate, source string
 	var bversion int64
 	var expires time.Time
-	if err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-		`SELECT owner_id, state, version, expires_at FROM import_batches
-		  WHERE book_id = ? AND id = ?`), c.BookID, batchID).
-		Scan(&owner, &bstate, &bversion, &expires); err != nil {
+	if err := tx.QueryRow(ctx,
+		`SELECT owner_id, state, version, expires_at, source FROM import_batches
+		  WHERE book_id = ? AND id = ? FOR UPDATE`, c.BookID, batchID).
+		Scan(&owner, &bstate, &bversion, &expires, &source); err != nil {
 		writeError(w, r, domain.ErrNotVisible("导入批次不存在"))
 		return
 	}
@@ -439,160 +523,155 @@ func (s *Server) commitImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 先原单后回款：按 original_external_id 排序，原单在前
-	order := make([]int, 0, len(in.Rows))
-	byRow := map[int]int{}
-	for i, row := range in.Rows {
-		order = append(order, i)
-		byRow[row.RowNo] = i
+	// 切勿按原始行号推断依赖关系：很多账单按时间倒序导出。
+	for i := range in.Rows {
+		a := &in.Rows[i]
+		if a.Action == "skip" {
+			continue
+		}
+		var payload []byte
+		if err := tx.QueryRow(ctx, `SELECT state,payload,source_account FROM import_rows WHERE batch_id=? AND row_no=?`, batchID, a.RowNo).Scan(&a.state, &payload, &a.account); err != nil {
+			writeError(w, r, domain.ErrValidation("提交的行号不在预检结果中"))
+			return
+		}
+		if len(a.ReplaceWith) > 0 {
+			payload = a.ReplaceWith
+		}
+		if json.Unmarshal(payload, &a.input) != nil {
+			writeError(w, r, domain.ErrValidation("导入行内容有误"))
+			return
+		}
 	}
-	sort.SliceStable(order, func(a, b int) bool {
-		ra, rb := in.Rows[order[a]], in.Rows[order[b]]
-		return importOrderKey(ra.RowNo) < importOrderKey(rb.RowNo)
+	sort.SliceStable(in.Rows, func(i, j int) bool {
+		a, b := in.Rows[i], in.Rows[j]
+		if (a.input.Kind == "refund") != (b.input.Kind == "refund") {
+			return a.input.Kind != "refund"
+		}
+		return a.RowNo < b.RowNo
 	})
-
-	failed := 0
-	posted := 0
-	for _, idx := range order {
-		row := in.Rows[idx]
-		if row.Action == "skip" {
+	newState := "committed"
+	for _, a := range in.Rows {
+		if a.Action == "skip" || (a.Action == "keep" && a.state != "ready" && len(a.ReplaceWith) == 0) {
 			continue
 		}
-		var rstate, payload string
-		if err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-			`SELECT state, payload FROM import_rows WHERE batch_id = ? AND row_no = ?`),
-			batchID, row.RowNo).Scan(&rstate, &payload); err != nil {
-			failed++
-			continue
+		// 每一行的流水和来源事件号必须同时成功，旧预览并发提交也不能留下重复流水。
+		if _, err := tx.Exec(ctx, "SAVEPOINT import_row"); err != nil {
+			writeError(w, r, unavailable())
+			return
 		}
-		if rstate != "ready" && rstate != "duplicate" && rstate != "review" {
-			continue
-		}
-		// 合并：只更新已有流水的映射，不新建
-		if row.Action == "merge" {
-			if _, err := s.DB.ExecContext(r.Context(), s.DB.Rebind(
-				`UPDATE import_rows SET state = 'posted', entry_id = ?
-				  WHERE batch_id = ? AND row_no = ?`),
-				row.ExistingEntryID, batchID, row.RowNo); err != nil {
-				failed++
-				continue
-			}
-			posted++
-			continue
-		}
-
-		// 构造入账输入
-		var data map[string]any
-		if len(row.ReplaceWith) > 0 {
-			if err := unmarshalJSONInto(string(row.ReplaceWith), &data); err != nil || data == nil {
-				failed++
-				continue
+		var entryID string
+		var issue *domain.AppError
+		merged := a.Action == "merge"
+		if merged {
+			if err := tx.QueryRow(ctx, `SELECT id FROM entries WHERE book_id=? AND id=? AND status='posted'`, c.BookID, a.ExistingEntryID).Scan(&entryID); err != nil {
+				issue = domain.ErrNotVisible("待合并流水不存在")
 			}
 		} else {
-			if err := unmarshalJSONInto(payload, &data); err != nil || data == nil {
-				failed++
-				continue
+			entryID, issue = s.postImportRow(r, tx, c, a.input, source, a.account)
+		}
+		if issue == nil {
+			// 已被引用、未能撤回的原单也占用事件号；唯一索引只覆盖 posted。
+			res, err := tx.Exec(ctx, `UPDATE import_rows i SET state='posted',entry_id=?, error_message=NULL,
+				payload=payload || jsonb_build_object('merged',?::boolean,'kind',?::text,'amount_minor',?::bigint)
+				WHERE batch_id=? AND row_no=? AND NOT EXISTS (
+					SELECT 1 FROM import_rows old WHERE old.state='blocked'
+					  AND old.book_id=i.book_id AND old.origin=i.origin AND old.source_account=i.source_account
+					  AND old.external_event_id=i.external_event_id
+				)`, entryID, merged, a.input.Kind, a.input.AmountMinor, batchID, a.RowNo)
+			if err != nil {
+				issue = domain.ErrValidation("登记导入行失败，请核对来源事件号是否重复")
+			} else if changed, err := res.RowsAffected(); err != nil || changed != 1 {
+				issue = domain.ErrValidation("原流水未能撤回，请勿重复导入")
 			}
 		}
-		entryIn, appErr := s.importEntryInput(r, c, data)
-		if appErr != nil {
-			failed++
-			continue
+		if issue != nil {
+			newState = "partial"
+			if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT import_row"); err != nil {
+				writeError(w, r, unavailable())
+				return
+			}
+			if _, err := tx.Exec(ctx, `UPDATE import_rows SET state='invalid',error_code=?,error_message=? WHERE batch_id=? AND row_no=?`, issue.Code, issue.Message, batchID, a.RowNo); err != nil {
+				writeError(w, r, unavailable())
+				return
+			}
 		}
-		scope := store.IdempotencyScope{
-			ActorID:    sess.UserID,
-			BookID:     c.BookID,
-			RequestKey: r.Header.Get("Idempotency-Key") + "-row" + strconv.Itoa(row.RowNo),
+		if _, err := tx.Exec(ctx, "RELEASE SAVEPOINT import_row"); err != nil {
+			writeError(w, r, unavailable())
+			return
 		}
-		digest := payloadDigest(r.Method, r.URL.Path,
-			queryString(r)+"#row"+strconv.Itoa(row.RowNo), []byte(payload))
-		receipt, appErr := s.Ledger.PostEntry(r.Context(), c, entryIn, scope,
-			r.Method, r.URL.Path, queryString(r)+"#row"+strconv.Itoa(row.RowNo), digest)
-		if appErr != nil {
-			failed++
-			continue
-		}
-		if _, err := s.DB.ExecContext(r.Context(), s.DB.Rebind(
-			`UPDATE import_rows SET state = 'posted', entry_id = ?
-			  WHERE batch_id = ? AND row_no = ?`),
-			receipt.ID, batchID, row.RowNo); err != nil {
-			failed++
-			continue
-		}
-		posted++
 	}
-
-	newState := "committed"
-	if failed > 0 {
-		newState = "partial"
-	}
-	if _, err := s.DB.ExecContext(r.Context(), s.DB.Rebind(
+	if _, err := tx.Exec(ctx,
 		`UPDATE import_batches SET state = ?, version = version + 1, committed_at = ?
-		  WHERE book_id = ? AND id = ?`),
-		newState, store.Now(), c.BookID, batchID); err != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "更新批次状态失败"))
+		  WHERE book_id = ? AND id = ?`, newState, store.Now(), c.BookID, batchID); err != nil {
+		writeError(w, r, unavailable())
 		return
 	}
-	bv, appErr := s.loadBatchView(r, c, batchID)
+	finishImport(w, r, tx, scope, batchID)
+}
+
+func finishImport(w http.ResponseWriter, r *http.Request, tx *store.Tx, scope store.IdempotencyScope, batchID string) {
+	ctx := r.Context()
+	bv, appErr := batchView(r, tx, batchID)
 	if appErr != nil {
 		writeError(w, r, appErr)
+		return
+	}
+	response, err := json.Marshal(bv)
+	if err != nil || tx.FinishIdempotency(ctx, scope, http.StatusOK, response, batchID) != nil || tx.Commit() != nil {
+		writeError(w, r, unavailable())
 		return
 	}
 	writeJSON(w, http.StatusOK, bv)
 }
 
-// importOrderKey 让原单排在回款之前。回款行有 original_external_id，排到后面。
-func importOrderKey(rowNo int) int { return rowNo }
-
-// importEntryInput 把导入行转成正式入账输入。
-func (s *Server) importEntryInput(r *http.Request, c service.Context,
-	data map[string]any) (service.EntryInput, *domain.AppError) {
-
-	in := service.EntryInput{}
-	if v, ok := data["kind"].(string); ok {
-		in.Kind = v
+func (s *Server) postImportRow(r *http.Request, tx *store.Tx, c service.Context, row importRow, source, account string) (string, *domain.AppError) {
+	if row.AmountMinor == nil || *row.AmountMinor <= 0 || row.OccurredAt == "" {
+		return "", domain.ErrValidation("导入行缺少有效金额或时间")
 	}
-	if v, ok := data["occurred_at"].(string); ok {
-		in.OccurredAt = v
-	}
-	if v, ok := data["amount_minor"].(float64); ok {
-		in.AmountMinor = int64(v)
-	} else if v, ok := data["amount_minor"].(int64); ok {
-		in.AmountMinor = v
-	}
-	in.Currency = "CNY"
-	if v, ok := data["merchant"].(string); ok {
-		in.Merchant = v
-	}
-	if v, ok := data["account_name"].(string); ok {
-		// 按账户名解析本账本账户
-		var accID string
-		err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-			`SELECT id FROM accounts WHERE book_id = ? AND name = ? AND archived_at IS NULL`),
-			c.BookID, v).Scan(&accID)
-		if err != nil {
-			return in, domain.ErrValidation("账户名无法映射").
-				WithField("/account_name", "UNMAPPED", "找不到对应账户")
+	accountByName := func(name string) (string, *domain.AppError) {
+		var id string
+		if err := tx.QueryRow(r.Context(), `SELECT id FROM accounts WHERE book_id=? AND name=? AND archived_at IS NULL`, c.BookID, name).Scan(&id); err != nil {
+			return "", domain.ErrValidation("找不到对应账户：" + name)
 		}
-		in.AccountID = accID
+		return id, nil
 	}
-	if v, ok := data["category_name"].(string); ok && v != "" {
-		// 分类按规范化名映射；找不到时交给入账流程新建
-		var catID string
-		err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-			`SELECT id FROM categories WHERE book_id = ? AND normalized_name = ?
-			  AND archived_at IS NULL`),
-			c.BookID, service.NormalizeCategoryName(v)).Scan(&catID)
-		if err == nil {
-			in.CategoryID = catID
-		} else {
-			in.NewCategory = &service.NewCategory{Name: v}
+	accountID, issue := accountByName(row.AccountName)
+	if issue != nil {
+		return "", issue
+	}
+	if source == "csv" && account != "" && account != accountID {
+		return "", domain.ErrValidation("CSV 账户与预检来源不一致，请重新预检")
+	}
+	in := service.EntryInput{FromImport: true, Kind: row.Kind, OccurredAt: row.OccurredAt, AmountMinor: *row.AmountMinor, Currency: "CNY", Merchant: row.Merchant}
+	switch row.Kind {
+	case "expense", "income":
+		in.AccountID = accountID
+		in.NewCategory = &service.NewCategory{Name: row.CategoryName}
+	case "transfer":
+		in.FromAccountID = accountID
+		in.ToAccountID, issue = accountByName(row.ToAccountName)
+		if issue != nil {
+			return "", issue
 		}
+		in.Note = row.Merchant
+	case "refund":
+		origin, issue := importOriginal(r, tx, c.BookID, source, account, row.OriginalExternalID)
+		if issue != nil {
+			return "", issue
+		}
+		receipt, issue := writeRefund(r, tx, c, origin, nil, refundInput{AmountMinor: in.AmountMinor, OccurredAt: in.OccurredAt, Note: in.Merchant, AccountID: accountID}, "import")
+		if issue != nil {
+			return "", issue
+		}
+		return receipt.ID, nil
+	default:
+		return "", domain.ErrValidation("该类型需要补充信息，请手动记账")
 	}
-	if in.Kind == "" || in.OccurredAt == "" || in.AmountMinor <= 0 {
-		return in, domain.ErrValidation("导入行缺少必填字段")
+	receipt, issue := s.Ledger.PostEntryInTx(r.Context(), tx, c, in)
+	if issue != nil {
+		return "", issue
 	}
-	return in, nil
+	return receipt.ID, nil
 }
 
 // rollbackImport 按依赖逆序冲回。
@@ -614,16 +693,19 @@ func (s *Server) rollbackImport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, appErr)
 		return
 	}
-	batchID := PathParam(r, "batch_id")
-	var owner, bstate string
-	var bversion int64
-	if err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-		`SELECT owner_id, state, version FROM import_batches WHERE book_id = ? AND id = ?`),
-		c.BookID, batchID).Scan(&owner, &bstate, &bversion); err != nil {
-		writeError(w, r, domain.ErrNotVisible("导入批次不存在"))
+	ctx := r.Context()
+	tx, scope := s.beginVersionedChange(w, r, sess, c, bodyBytes(r))
+	if tx == nil {
 		return
 	}
-	if owner != sess.UserID {
+	defer tx.Rollback()
+	batchID := PathParam(r, "batch_id")
+	var bstate string
+	var bversion int64
+	if err := tx.QueryRow(ctx,
+		`SELECT state, version FROM import_batches
+		  WHERE book_id = ? AND id = ? AND owner_id = ? FOR UPDATE`,
+		c.BookID, batchID, sess.UserID).Scan(&bstate, &bversion); err != nil {
 		writeError(w, r, domain.ErrNotVisible("导入批次不存在"))
 		return
 	}
@@ -633,109 +715,114 @@ func (s *Server) rollbackImport(w http.ResponseWriter, r *http.Request) {
 	}
 	if bstate == "rolled_back" || bstate == "preview" {
 		writeError(w, r, domain.NewError(domain.CodeDependencyConflict,
-			"导入批次没有可撤回的入账").
-			WithField("", "STATE", "批次状态不可撤回"))
+			"导入批次没有可撤回的入账").WithField("", "STATE", "批次状态不可撤回"))
 		return
 	}
 
-	// 逆序：先回款后原单
-	rows, err := s.DB.QueryContext(r.Context(), s.DB.Rebind(
-		`SELECT row_no, entry_id FROM import_rows
-		  WHERE batch_id = ? AND state = 'posted' AND entry_id IS NOT NULL
-		  ORDER BY row_no DESC`), batchID)
+	// 不能按行号推测依赖顺序。先撤退款，再逐笔核对原单是否仍被有效流水引用。
+	// 旧版未记录 merged。仅当旧版逐行入账回执证明该批次创建了此流水时才允许作废。
+	rows, err := tx.Query(ctx,
+		`SELECT i.row_no, i.entry_id, COALESCE((i.payload->>'merged')::boolean,
+		        CASE WHEN EXISTS (
+		            SELECT 1 FROM requests r WHERE r.book_id=i.book_id AND r.result_ref=i.entry_id
+		              AND r.method='POST' AND r.status='succeeded' AND r.status_code=201
+		              AND r.path='/api/v1/books/'||i.book_id||'/imports/'||i.batch_id||'/commit'
+		              AND r.query LIKE '%#row'||i.row_no::text
+		        ) THEN false END)
+		   FROM import_rows i JOIN entries e ON e.book_id=i.book_id AND e.id=i.entry_id
+		  WHERE i.book_id=? AND i.batch_id=? AND i.state IN ('posted','blocked')
+		  ORDER BY (e.kind='refund') DESC, i.row_no DESC FOR UPDATE OF e`, c.BookID, batchID)
 	if err != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "读取导入行失败"))
+		writeError(w, r, unavailable())
 		return
 	}
 	type item struct {
 		rowNo   int
 		entryID string
+		merged  sql.NullBool
 	}
-	items := []item{}
+	var items []item
 	for rows.Next() {
 		var it item
-		if err := rows.Scan(&it.rowNo, &it.entryID); err == nil {
-			items = append(items, it)
+		if err := rows.Scan(&it.rowNo, &it.entryID, &it.merged); err != nil {
+			rows.Close()
+			writeError(w, r, unavailable())
+			return
 		}
+		items = append(items, it)
 	}
-	rows.Close()
-
-	blocked := 0
-	for _, it := range items {
-		// 编辑过（版本 > 1）或已被引用（有后续流水指向它）的列 blocked
-		var version int64
-		var status string
-		if err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-			`SELECT current_version, status FROM entries WHERE book_id = ? AND id = ?`),
-			c.BookID, it.entryID).Scan(&version, &status); err != nil {
-			blocked++
-			continue
-		}
-		var refs int
-		_ = s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-			`SELECT COUNT(*) FROM entries WHERE book_id = ? AND origin_id = ?`),
-			c.BookID, it.entryID).Scan(&refs)
-		if version > 1 || refs > 0 || status != "posted" {
-			if _, err := s.DB.ExecContext(r.Context(), s.DB.Rebind(
-				`UPDATE import_rows SET state = 'blocked',
-				        error_message = '流水已编辑或已被引用，无法撤回'
-				  WHERE batch_id = ? AND row_no = ?`), batchID, it.rowNo); err != nil {
-				blocked++
-			}
-			blocked++
-			continue
-		}
-		// 冲回：置为 voided，由触发器减去原变动和支出
-		tx, txErr := s.DB.BeginEntryTx(r.Context(), c.BookID, sess.UserID)
-		if txErr != nil {
-			blocked++
-			continue
-		}
-		if _, err := tx.Exec(r.Context(),
-			`UPDATE entries SET status = 'voided' WHERE book_id = ? AND id = ?`,
-			c.BookID, it.entryID); err != nil {
-			tx.Rollback()
-			blocked++
-			continue
-		}
-		if err := tx.WriteAudit(r.Context(), "import.rollback", it.entryID, "ok",
-			map[string]any{"batch_id": batchID, "row_no": it.rowNo}); err != nil {
-			tx.Rollback()
-			blocked++
-			continue
-		}
-		if err := tx.RecordChange(r.Context(), "entry", it.entryID, "voided"); err != nil {
-			tx.Rollback()
-			blocked++
-			continue
-		}
-		if err := tx.Commit(); err != nil {
-			blocked++
-			continue
-		}
-		if _, err := s.DB.ExecContext(r.Context(), s.DB.Rebind(
-			`UPDATE import_rows SET state = 'rolled_back' WHERE batch_id = ? AND row_no = ?`),
-			batchID, it.rowNo); err != nil {
-			blocked++
-		}
+	if rows.Close() != nil || rows.Err() != nil {
+		writeError(w, r, unavailable())
+		return
 	}
-
 	newState := "rolled_back"
-	if blocked > 0 {
-		newState = "partial"
+	for _, it := range items {
+		state := "rolled_back"
+		message := ""
+		// 合并行只撤除来源映射，绝不作废本来已有的流水。
+		if !it.merged.Valid {
+			state, message = "blocked", "旧版导入缺少逐行入账回执，已保留原流水，请手动核对"
+			newState = "partial"
+		} else if !it.merged.Bool {
+			ok, err := rollbackImportedEntry(r, tx, batchID, it.rowNo, it.entryID)
+			if err != nil {
+				writeError(w, r, unavailable())
+				return
+			}
+			if !ok {
+				state, message = "blocked", "流水已变更或已被引用，无法撤回"
+				newState = "partial"
+			}
+		}
+		if _, err := tx.Exec(ctx, `UPDATE import_rows SET state=?,error_message=? WHERE batch_id=? AND row_no=?`,
+			state, nullStr(message), batchID, it.rowNo); err != nil {
+			writeError(w, r, unavailable())
+			return
+		}
 	}
-	if _, err := s.DB.ExecContext(r.Context(), s.DB.Rebind(
-		`UPDATE import_batches SET state = ?, version = version + 1
-		  WHERE book_id = ? AND id = ?`), newState, c.BookID, batchID); err != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "更新批次状态失败"))
+	if _, err := tx.Exec(ctx, `UPDATE import_batches SET state=?,version=version+1 WHERE book_id=? AND id=?`, newState, c.BookID, batchID); err != nil {
+		writeError(w, r, unavailable())
 		return
 	}
-	bv, appErr := s.loadBatchView(r, c, batchID)
-	if appErr != nil {
-		writeError(w, r, appErr)
-		return
+	finishImport(w, r, tx, scope, batchID)
+}
+
+// 账户和每日汇总由流水状态触发器冲回，信用账户的占用额度则须与导入反向处理。
+func rollbackImportedEntry(r *http.Request, tx *store.Tx, batchID string, rowNo int, id string) (bool, error) {
+	ctx := r.Context()
+	var kind, rev string
+	var account sql.NullString
+	var amount int64
+	err := tx.QueryRow(ctx, `UPDATE entries e SET status='voided',voided_at=now(),version=e.version+1
+		FROM entry_revisions rev
+		WHERE e.book_id=? AND e.id=? AND e.current_version=1 AND e.status='posted'
+		  AND rev.book_id=e.book_id AND rev.entry_id=e.id AND rev.revision=e.current_version
+		  AND NOT EXISTS(SELECT 1 FROM entries child WHERE child.book_id=e.book_id AND child.origin_id=e.id AND child.status<>'voided')
+		  AND NOT EXISTS(SELECT 1 FROM allocations a WHERE a.revision_id=rev.id)
+		  AND NOT EXISTS(SELECT 1 FROM statement_items si WHERE si.revision_id=rev.id)
+		RETURNING e.kind,rev.id,rev.account_id,rev.amount_minor`, tx.BookID(), id).Scan(&kind, &rev, &account, &amount)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
 	}
-	writeJSON(w, http.StatusOK, bv)
+	if err != nil {
+		return false, err
+	}
+	if account.Valid && (kind == "expense" || kind == "refund") {
+		if kind == "expense" {
+			amount = -amount
+			if _, err := tx.Exec(ctx, `UPDATE limit_events SET kind='reverse' WHERE book_id=? AND revision_id=? AND kind='occupy'`, tx.BookID(), rev); err != nil {
+				return false, err
+			}
+		}
+		if _, err := tx.Exec(ctx, `UPDATE accounts SET used_principal_minor=used_principal_minor+?
+			WHERE book_id=? AND id=? AND (class='credit' OR (class<>'ordinary' AND ?='refund'))`, amount, tx.BookID(), account.String, kind); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.WriteAudit(ctx, "import.rollback", id, "ok", map[string]any{"batch_id": batchID, "row_no": rowNo}); err != nil {
+		return false, err
+	}
+	return true, tx.RecordChange(ctx, "entry", id, "voided")
 }
 
 // ---- 附件 ----

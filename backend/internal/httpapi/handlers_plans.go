@@ -406,8 +406,7 @@ func (s *Server) simulateSavings(w http.ResponseWriter, r *http.Request) {
 	}
 	var reserved int64
 	_ = s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-		`SELECT COALESCE(SUM(CASE WHEN type IN ('reserve', 'declare') THEN delta_minor
-		                          ELSE -delta_minor END), 0)
+		`SELECT `+goalReservedSQL+`
 		   FROM goal_events WHERE book_id = ? AND goal_id = ?`),
 		c.BookID, in.GoalID).Scan(&reserved)
 

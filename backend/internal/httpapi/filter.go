@@ -20,7 +20,10 @@ func joinFilter(parts []string) string {
 	}
 	// 排序保证同一筛选组合的摘要稳定
 	sorted := make([]string, len(parts))
-	copy(sorted, parts)
+	// 只转义分隔符和转义符，普通的 from=、to= 等条件继续兼容已有游标。
+	for i, part := range parts {
+		sorted[i] = strings.ReplaceAll(strings.ReplaceAll(part, "%", "%25"), "&", "%26")
+	}
 	for i := 1; i < len(sorted); i++ {
 		for j := i; j > 0 && sorted[j] < sorted[j-1]; j-- {
 			sorted[j-1], sorted[j] = sorted[j], sorted[j-1]

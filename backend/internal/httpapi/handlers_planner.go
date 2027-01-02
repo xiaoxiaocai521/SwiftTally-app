@@ -60,6 +60,7 @@ type plannerItem struct {
 	Data     json.RawMessage `json:"data"`
 	Likes    pq.StringArray  `json:"likes"`
 	Entries  json.RawMessage `json:"entries"`
+	GoalID   string          `json:"goal_id,omitempty"`
 }
 
 func (s *Server) plannerAccess(r *http.Request, shared bool) (*service.ActiveSession, service.Context, *domain.AppError) {
@@ -127,7 +128,8 @@ func (s *Server) listPlanner(w http.ResponseWriter, r *http.Request) {
                   AND child.kind IN ('refund','reimbursement')),0)) ORDER BY v.occurred_at DESC, e.id)
             FROM planner_links l JOIN entries e ON (e.book_id,e.id)=(l.book_id,l.entry_id)
             JOIN entry_revisions v ON (v.book_id,v.entry_id,v.revision)=(e.book_id,e.id,e.current_version)
-            WHERE l.book_id=p.book_id AND l.item_id=p.id AND e.status IN ('posted','disputed')), '[]'::json)
+            WHERE l.book_id=p.book_id AND l.item_id=p.id AND e.status IN ('posted','disputed')), '[]'::json),
+        COALESCE((`+plannerGoalSQL+`),'')
         FROM planner_items p WHERE p.book_id=$1 AND `+filter+` ORDER BY p.created_at DESC,p.id`, args...)
 	if err != nil {
 		writeError(w, r, unavailable())
@@ -137,7 +139,7 @@ func (s *Server) listPlanner(w http.ResponseWriter, r *http.Request) {
 	items := []plannerItem{}
 	for rows.Next() {
 		var p plannerItem
-		if err := rows.Scan(&p.ID, &p.Kind, &p.Version, &p.AuthorID, &p.Data, &p.Likes, &p.Entries); err != nil {
+		if err := rows.Scan(&p.ID, &p.Kind, &p.Version, &p.AuthorID, &p.Data, &p.Likes, &p.Entries, &p.GoalID); err != nil {
 			writeError(w, r, unavailable())
 			return
 		}

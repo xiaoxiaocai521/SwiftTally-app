@@ -218,7 +218,7 @@ func (s *Server) mcpPost(w http.ResponseWriter, r *http.Request) {
 					"tools": map[string]any{"listChanged": false},
 				},
 				"serverInfo": map[string]any{
-					"name": "swifttally", "version": "0.2.3-bata",
+					"name": "swifttally", "version": "0.2.4",
 				},
 			},
 		})
@@ -791,7 +791,7 @@ func (s *Server) toolGoalsList(r *http.Request, conn *mcpConnection,
 	rows, err := s.DB.QueryContext(r.Context(), s.DB.Rebind(
 		`SELECT g.id,g.name,g.target_minor,CASE WHEN ? THEN
  (SELECT coalesce(sum(pledge_minor),0) FROM goal_members WHERE book_id=g.book_id AND goal_id=g.id AND published)
- ELSE (SELECT coalesce(sum(CASE WHEN type IN ('reserve','declare') THEN delta_minor ELSE -delta_minor END),0)
+ ELSE (SELECT `+goalReservedSQL+`
  FROM goal_events WHERE book_id=g.book_id AND goal_id=g.id) END
  FROM goals g WHERE book_id=? AND state IN ('active','reached','using')
  ORDER BY priority DESC, created_at DESC LIMIT 500`), c.IsPair(), c.BookID)
@@ -855,8 +855,7 @@ func (s *Server) toolSavingsSimulate(r *http.Request, conn *mcpConnection,
 			c.BookID, args.GoalID).Scan(&reserved)
 	} else {
 		loadErr = s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-			`SELECT COALESCE(SUM(CASE WHEN type IN ('reserve','declare') THEN delta_minor
-			                          ELSE -delta_minor END), 0)
+			`SELECT `+goalReservedSQL+`
 			   FROM goal_events WHERE book_id = ? AND goal_id = ?`),
 			c.BookID, args.GoalID).Scan(&reserved)
 	}

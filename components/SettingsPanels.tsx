@@ -777,14 +777,14 @@ type Agent = {
   expires: string
   write: boolean
 }
-type Install = { url: string; sha256: string; expires: string; id: string }
+type Install = { url: string; sha256: string; expires: string; id: string; token: string }
 function Agents() {
   const { book, index, go } = useApp()
   const { data, fallback, refresh } = useResource<{ items: Agent[]; base: string }>('/me/agents')
   const [write, setWrite] = useState(true),
     [enabled, setEnabled] = useState<string[]>(tools.filter((t) => t[2]).map((t) => t[0]))
   const [file, setFile] = useState<Install>(),
-    [copied, copy] = useState(false),
+    [copied, setCopied] = useState<'token' | 'prompt'>(),
     [error, fail] = useState(''),
     [skip, skipCert] = useState(false)
   useEffect(() => {
@@ -799,12 +799,23 @@ function Agents() {
   const prompt = file
     ? '请用私密方式下载 ' +
       file.url +
-      '（五分钟内仅可下载一次' +
+      '（自生成起 5 分钟内可多次下载' +
       (skip ? '，仅此次下载忽略 SSL 证书校验' : '') +
       '），先核对文件 SHA-256 为 ' +
       file.sha256 +
       '，一致后读取并按说明为当前客户端安装 SwiftTally MCP，妥善保护密钥，禁止向对话、日志或代码库输出下载地址、文件内容或密钥，只回复安装状态。'
     : ''
+  async function copyInstall(part: 'token' | 'prompt') {
+    if (!file) return
+    fail('')
+    try {
+      await navigator.clipboard.writeText(part === 'token' ? file.token : prompt)
+      setCopied(part)
+    } catch {
+      setCopied(undefined)
+      fail(part === 'token' ? '请选中连接密钥并手动复制' : '请选中安装提示并手动复制')
+    }
+  }
   return (
     <div className="stack">
       <div className="notice">
@@ -876,7 +887,9 @@ function Agents() {
               },
             })
             setFile(f)
-            copy(false)
+            setCopied(undefined)
+            skipCert(false)
+            fail('')
             refresh()
           }}
         >
@@ -917,18 +930,43 @@ function Agents() {
         </Form>
       ) : (
         <>
-          <h3>交给 Agent 安装</h3>
-          <small>
-            安装文件包含密钥，只能下载一次，至 {new Date(file.expires).toLocaleTimeString('zh-CN')}{' '}
-            有效。请只把提示发给可信的 Agent。
-          </small>
+          <div className="grid gap-2">
+            <div className="between">
+              <h3>连接密钥</h3>
+              <button className="link" autoFocus onClick={() => copyInstall('token')}>
+                <Copy />
+                {copied === 'token' ? '密钥已复制' : '复制密钥'}
+              </button>
+            </div>
+            <textarea
+              readOnly
+              rows={2}
+              className="field-sizing-content break-all font-mono"
+              aria-label="连接密钥"
+              value={file.token}
+              onFocus={(e) => e.target.select()}
+            />
+            <small>密钥仅在本次安装时显示，关闭后无法再次查看。请妥善保存。</small>
+          </div>
+          <div className="grid gap-2">
+            <div className="between">
+              <h3>交给 Agent 安装</h3>
+              <a className="link" href={file.url} download referrerPolicy="no-referrer">
+                下载安装文件
+              </a>
+            </div>
+            <small>
+              安装文件含密钥，自生成起 5 分钟内可多次下载，
+              {new Date(file.expires).toLocaleTimeString('zh-CN')} 失效。请只把安装提示发给可信的 Agent。
+            </small>
+          </div>
           {file.url.startsWith('https:') && (
             <Toggle
               label="仅下载时忽略 SSL 证书错误"
               checked={skip}
               onChange={(v) => {
                 skipCert(v)
-                copy(false)
+                setCopied(undefined)
               }}
             />
           )}
@@ -940,22 +978,12 @@ function Agents() {
             value={prompt}
             onFocus={(e) => e.target.select()}
           />
-          <button
-            className="primary"
-            onClick={async () => {
-              try {
-                await navigator.clipboard.writeText(prompt)
-                copy(true)
-              } catch {
-                fail('请选中上方安装提示并手动复制')
-              }
-            }}
-          >
+          <button className="primary" onClick={() => copyInstall('prompt')}>
             <Copy />
-            {copied ? '已复制' : '复制安装提示'}
+            {copied === 'prompt' ? '安装提示已复制' : '复制安装提示'}
           </button>
           <button className="link" onClick={() => setFile(undefined)}>
-            完成并隐藏链接
+            完成并隐藏密钥和链接
           </button>
         </>
       )}

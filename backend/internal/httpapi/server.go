@@ -162,7 +162,9 @@ func (s *Server) Register(rt *Router) {
 	rt.Handle("POST", "/api/v1/books/{book_id}/goals/{goal_id}/allocations", s.allocateEntry)
 	rt.Handle("DELETE", "/api/v1/books/{book_id}/goals/{goal_id}/allocations/{allocation_id}", s.removeAllocation)
 
-	// ---- 存钱试算与自动计划（10）----
+	// ---- 个人手动试算快照、存钱试算与自动计划（12）----
+	rt.Handle("GET", "/api/v1/books/{book_id}/savings-plans", s.listSavingsPlans)
+	rt.Handle("PUT", "/api/v1/books/{book_id}/goals/{goal_id}/savings-plan", s.saveSavingsPlan)
 	// 静态路径优先于动态 /plans/{plan_id}
 	rt.Handle("GET", "/api/v1/books/{book_id}/plans/automation", s.getPlanPolicy)
 	rt.Handle("PUT", "/api/v1/books/{book_id}/plans/automation", s.configurePlanPolicy)
@@ -174,6 +176,13 @@ func (s *Server) Register(rt *Router) {
 	rt.Handle("GET", "/api/v1/books/{book_id}/plans/{plan_id}", s.getPlan)
 	rt.Handle("POST", "/api/v1/books/{book_id}/plans/{plan_id}/adopt", s.adoptPlan)
 	rt.Handle("POST", "/api/v1/books/{book_id}/plans/{plan_id}/steps/{step_id}/decide", s.decidePlanStep)
+
+	rt.Handle("GET", "/api/v1/books/{book_id}/cat-home", s.getCatHome)
+	rt.Handle("PUT", "/api/v1/books/{book_id}/cat-home", s.saveCatHome)
+	s.registerTrips(rt)
+	rt.Handle("GET", "/api/v1/books/{book_id}/yearbook", s.getYearbook)
+	rt.Handle("GET", "/api/v1/books/{book_id}/purchase-reviews", s.listPurchaseReviews)
+	rt.Handle("PUT", "/api/v1/books/{book_id}/purchase-reviews/{entry_id}", s.savePurchaseReview)
 
 	// ---- 导入、附件与导出（11）----
 	rt.Handle("POST", "/api/v1/books/{book_id}/imports/preview", s.previewImport)

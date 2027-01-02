@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import Papa from 'papaparse'
-import { headings, parse, preview } from '@/lib/csv'
+import { headings, importPreview, importResult, parse } from '@/lib/csv'
 import { cost, income, sum, type Item } from '@/lib/ledger'
 import * as api from '@/lib/api'
 import { useApp } from './context'
@@ -39,11 +39,16 @@ export function Importer() {
   const [confirm, setConfirm] = useState(false)
   // 远端导入：本地只负责读文件与列映射，预检/入账/撤回都由服务端负责
   const [remoteBatch, setRemoteBatch] = useState<api.ImportBatch | null>(null)
+  const [result, setResult] = useState<ReturnType<typeof importResult>>()
   const [busy, setBusy] = useState(false)
   const lastKey = 'swift:import:' + index.bookId
   const [lastBatch, setLastBatch] = useState<string>(() => localStorage.getItem(lastKey) || '')
-  const list = useMemo(() => (file ? preview(book, file.rows, columns, now) : []), [file, columns, book, now])
-  const selected = list.filter((r) => r.entry && r.select !== changed.includes(r.index)).map((r) => r.entry!)
+  const list = useMemo(
+    () => (file ? importPreview(book, file.rows, columns, now) : []),
+    [file, columns, book, now],
+  )
+  const checked = list.filter((r) => r.input && r.select !== changed.includes(r.index))
+  const selected = checked.map((r) => r.entry!)
   const duplicates = list.filter((r) => r.reason === '重复').length
   return (
     <Modal title="导入账单" wide>
@@ -55,14 +60,20 @@ export function Importer() {
         <input
           type="file"
           aria-label="选择 CSV"
+          disabled={busy}
           accept=".csv,text/csv"
           onChange={async (e) => {
             const value = e.target.files?.[0]
             if (!value) return
+            // 修正失败行后允许重新选择同名文件。
+            e.target.value = ''
             setFile(undefined)
             setError('')
             setChanged([])
             setRemoteBatch(null)
+            setResult(undefined)
+            setConfirm(false)
+            setBusy(true)
             try {
               const buffer = await value.arrayBuffer()
               let text = ''
@@ -76,11 +87,22 @@ export function Importer() {
               setFile(data)
             } catch (err) {
               setError((err as Error).message)
+            } finally {
+              setBusy(false)
             }
           }}
         />
         {error && <p className="error">{error}</p>}
-        {file && (
+        {result && (
+          <div role="alert" className="notice">
+            <strong>{result.message}</strong>
+            {result.failures.map((message) => (
+              <p key={message}>{message}</p>
+            ))}
+            <small>请核对失败行，修正后重新选择文件并预检。</small>
+          </div>
+        )}
+        {file && !result && (
           <>
             <details>
               <summary>调整字段映射</summary>
@@ -88,6 +110,7 @@ export function Importer() {
                 <label key={h} className="grid grid-cols-2 my-2 items-center">
                   {h}
                   <select
+                    disabled={busy}
                     value={columns[i]}
                     onChange={(e) => {
                       setRemoteBatch(null)
@@ -106,7 +129,7 @@ export function Importer() {
               ))}
             </details>
             <div className="notice">
-              共 {list.length} 条 · {duplicates} 条重复 · {selected.length} 条新增
+              共 {list.length} 条 · {duplicates} 条重复 · {selected.length} 条已选
               <p>
                 收入 {money(sum(selected, income))}　净支出 {money(sum(selected, cost))}
               </p>
@@ -116,8 +139,8 @@ export function Importer() {
                 <label key={r.index} className="flex items-center gap-2 py-2">
                   <input
                     type="checkbox"
-                    disabled={!r.entry}
-                    checked={!!r.entry && r.select !== changed.includes(r.index)}
+                    disabled={busy || !r.input}
+                    checked={!!r.input && r.select !== changed.includes(r.index)}
                     onChange={() => {
                       setRemoteBatch(null)
                       setChanged(
@@ -128,6 +151,7 @@ export function Importer() {
                     }}
                   />
                   <span className="grow">
+                    {r.entry && r.entry.kind + ' · '}
                     {r.label}
                     <small className="block">
                       {r.entry && r.entry.time.replace('T', ' ') + ' · ' + r.entry.account} {r.reason}
@@ -145,24 +169,9 @@ export function Importer() {
                   setBusy(true)
                   setError('')
                   try {
-                    const rows: api.ImportRow[] = []
-                    for (const [i, e] of selected.entries()) {
-                      rows.push({
-                        row_no: i + 1,
-                        occurred_at: e.time + ':00+08:00',
-                        kind: e.kind === '收入' ? 'income' : e.kind === '转账' ? 'transfer' : 'expense',
-                        amount_minor: e.amount,
-                        account_name: e.account || undefined,
-                        to_account_name: e.to || undefined,
-                        category_name: e.category || undefined,
-                        merchant: e.title,
-                        external_id: e.id,
-                      })
-                    }
-                    const firstAccount = selected.find((e) => e.account)?.account || ''
+                    const rows = checked.map((row) => row.input!)
                     const b = await api.imports.preview(index.bookId, {
                       source: 'csv',
-                      source_account_id: index.accountId[firstAccount] || '',
                       rows,
                     })
                     setRemoteBatch(b)
@@ -178,8 +187,8 @@ export function Importer() {
               {remoteBatch && (
                 <>
                   <div className="notice">
-                    批次 {remoteBatch.id.slice(-8)} · {remoteBatch.state} · 支出{' '}
-                    {money(remoteBatch.expense_minor || 0)} · 收入 {money(remoteBatch.income_minor || 0)}
+                    批次 {remoteBatch.id.slice(-8)} · 净支出 {money(remoteBatch.expense_minor || 0)} · 收入{' '}
+                    {money(remoteBatch.income_minor || 0)}
                   </div>
                   <div className="max-h-72 overflow-auto">
                     {(remoteBatch.rows || []).map((r) => (
@@ -189,7 +198,9 @@ export function Importer() {
                           ? '可导入'
                           : r.state === 'duplicate'
                             ? '重复，忽略'
-                            : '无效，忽略'}
+                            : r.state === 'review'
+                              ? '待核对，跳过'
+                              : '无效，跳过'}
                         {r.message ? ' · ' + r.message : ''}
                       </div>
                     ))}
@@ -202,14 +213,28 @@ export function Importer() {
                         row_no: r.row_no,
                         action: (r.state === 'ready' ? 'keep' : 'skip') as 'keep' | 'skip',
                       }))
-                      const ok = await act(async () => {
-                        await api.imports.commit(index.bookId, remoteBatch.id, actions, remoteBatch.version)
-                        return undefined
-                      }, '已导入')
-                      if (ok) {
-                        localStorage.setItem(lastKey, remoteBatch.id)
-                        setLastBatch(remoteBatch.id)
-                        close()
+                      setBusy(true)
+                      let partial = false
+                      try {
+                        const ok = await act(async () => {
+                          const batch = await api.imports.commit(
+                            index.bookId,
+                            remoteBatch.id,
+                            actions,
+                            remoteBatch.version,
+                          )
+                          const summary = importResult(remoteBatch, batch, list.length)
+                          partial = summary.partial
+                          if (partial) setResult(summary)
+                          if (summary.posted) {
+                            localStorage.setItem(lastKey, batch.id)
+                            setLastBatch(batch.id)
+                          }
+                          return summary.message
+                        })
+                        if (ok && !partial) close()
+                      } finally {
+                        setBusy(false)
                       }
                     }}
                   >
@@ -223,20 +248,31 @@ export function Importer() {
         {lastBatch && (
           <button
             className="danger"
+            disabled={busy}
             onClick={async () => {
               if (!confirm) {
                 setConfirm(true)
                 return
               }
-              const ok = await act(async () => {
-                const cur = await api.imports.get(index.bookId, lastBatch)
-                await api.imports.rollback(index.bookId, lastBatch, cur.version)
-                return undefined
-              }, '已撤回最近一批导入')
-              if (ok) {
-                localStorage.removeItem(lastKey)
-                setLastBatch('')
-                close()
+              setBusy(true)
+              let blocked = false
+              try {
+                const ok = await act(async () => {
+                  const cur = await api.imports.get(index.bookId, lastBatch)
+                  const batch = await api.imports.rollback(index.bookId, lastBatch, cur.version)
+                  blocked = batch.state === 'partial'
+                  if (blocked) return '部分流水未撤回，请核对历史导入、已编辑或被引用的流水'
+                  return '已撤回最近一批导入'
+                })
+                if (ok) {
+                  if (!blocked) {
+                    localStorage.removeItem(lastKey)
+                    setLastBatch('')
+                  }
+                  close()
+                }
+              } finally {
+                setBusy(false)
               }
             }}
           >

@@ -89,8 +89,9 @@ func (s *Server) agents(r *http.Request, u *service.ActiveSession) (any, *domain
 		}
 	}
 	id, grant, token, file := store.NewID("con"), store.NewID("grt"), "st_"+rand.Text()+rand.Text(), rand.Text()+".md"
-	exp := time.Now().UTC().Add(time.Duration(in.Hours) * time.Hour)
-	deadline := time.Now().UTC().Add(5 * time.Minute)
+	now := time.Now().UTC()
+	exp := now.Add(time.Duration(in.Hours) * time.Hour)
+	deadline := now.Add(5 * time.Minute)
 	state := "active"
 	if c.IsPair() {
 		state = "pending"
@@ -123,7 +124,11 @@ func (s *Server) agents(r *http.Request, u *service.ActiveSession) (any, *domain
 	if _, err = tx.Exec(ctx, "INSERT INTO agent_documents VALUES(?,?,?,?)", hashToken(file), id, sealed, deadline); err != nil || tx.Commit() != nil {
 		return nil, unavailable()
 	}
-	return result{"id": id, "url": base + "/api/v1/install/" + file, "sha256": fmt.Sprintf("%x", sha256.Sum256([]byte(doc))), "expires": deadline}, nil
+	// 仅创建响应返回明文密钥，连接列表不回显。
+	return result{
+		"id": id, "token": token, "url": base + "/api/v1/install/" + file,
+		"sha256": fmt.Sprintf("%x", sha256.Sum256([]byte(doc))), "expires": deadline,
+	}, nil
 }
 func (s *Server) downloadAgent(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
@@ -131,7 +136,16 @@ func (s *Server) downloadAgent(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	name := PathParam(r, "file")
 	var id, enc string
-	err := s.DB.QueryRowContext(r.Context(), `DELETE FROM agent_documents d USING connections c,users u,grants g WHERE digest=$1 AND d.expires_at>now() AND c.id=d.connection_id AND c.user_id=u.id AND c.state='active' AND c.expires_at>now() AND g.connection_id=c.id AND g.state IN ('active','pending') AND NOT u.banned AND u.deleted_at IS NULL RETURNING c.id,d.ciphertext`, hashToken(name)).Scan(&id, &enc)
+	// 下载不消耗链接，也不续期；撤销或过期清理时再删除密文。
+	err := s.DB.QueryRowContext(r.Context(), `
+		SELECT c.id, d.ciphertext FROM agent_documents d
+		JOIN connections c ON c.id = d.connection_id
+		JOIN users u ON u.id = c.user_id
+		JOIN grants g ON g.connection_id = c.id
+		WHERE d.digest = $1 AND d.expires_at > now()
+		  AND c.state = 'active' AND c.expires_at > now()
+		  AND g.state IN ('active', 'pending') AND (g.expires_at IS NULL OR g.expires_at > now())
+		  AND NOT u.banned AND u.deleted_at IS NULL`, hashToken(name)).Scan(&id, &enc)
 	if err != nil {
 		http.NotFound(w, r)
 		return

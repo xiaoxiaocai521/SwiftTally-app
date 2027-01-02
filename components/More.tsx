@@ -1,6 +1,6 @@
 import { SettingsPanels } from './SettingsPanels'
 import { PlanShortcuts } from './Home'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { ArrowRight, CaretRight, Heart } from '@phosphor-icons/react'
 import { active, cents, dayLabel, raw, together, type Item } from '@/lib/ledger'
 import { useApp } from './context'
@@ -8,6 +8,8 @@ import { Empty, EntryRow, Field, Form, Info, Modal, More, Mark } from './UI'
 import { download, exportCsv } from './Csv'
 import * as api from '@/lib/api'
 import { readHistory } from '@/lib/remote'
+import { quickDraft, repeatDraft } from '@/lib/capture'
+import { categoryNames } from './CategoryIcon'
 export function Settings() {
   const { space, book, open, go, hidden, toggle, user, logout, setPreference, index, notify } = useApp()
   const [exporting, setExporting] = useState(false)
@@ -51,6 +53,11 @@ export function Settings() {
           <button className="soft" onClick={() => open({ kind: 'templates' })}>
             常用模板
           </button>
+          {!book.shared && (
+            <button className="soft" onClick={() => go('reviews')}>
+              买后回访
+            </button>
+          )}
         </div>
         <label className="between">
           隐藏金额
@@ -92,38 +99,99 @@ export function Settings() {
   )
 }
 export function Templates() {
-  const { book, open, money } = useApp()
+  const { book, open, money, index } = useApp()
+  const [line, setLine] = useState('')
+  const [error, setError] = useState('')
+  const recent = useMemo(() => {
+    const result: Item[] = []
+    const seen = new Set<string>()
+    for (const e of active(book).sort((a, b) => b.time.localeCompare(a.time))) {
+      if (e.disputed || (e.kind !== '收入' && e.kind !== '支出') || e.amount <= 0) continue
+      const key = e.kind + ':' + e.title
+      if (seen.has(key)) continue
+      seen.add(key)
+      result.push(e)
+      if (result.length === 3) break
+    }
+    return result
+  }, [book])
   const list: Partial<Item>[] = [
+    ...book.templates,
     { title: '咖啡', amount: 1800, category: '餐饮' },
     { title: '地铁', amount: 400, category: '交通' },
     { title: '午饭', amount: 2600, category: '餐饮' },
-    ...book.templates,
   ]
   return (
     <Modal title="常用模板">
       <div className="stack">
-        {list.map((t, i) => (
-          <button
-            key={i}
-            className="choice"
-            disabled={book.archived}
-            onClick={() => {
-              const { id, time, ...draft } = t
-              open({ kind: 'new', draft })
-            }}
-          >
-            <Mark name={i === 0 ? '咖啡' : t.category || '餐饮'} />
-            {t.title}
-            <span className="ml-auto">{money(t.amount!)}</span>
-            <CaretRight />
+        <form
+          className="stack"
+          onSubmit={(e) => {
+            e.preventDefault()
+            try {
+              const categories = categoryNames(index.categories, /^(收入|\+)/.test(line.trim()))
+              open({ kind: 'new', draft: quickDraft(line, categories) })
+            } catch (err) {
+              setError((err as Error).message)
+            }
+          }}
+        >
+          <Field title="快捷记账">
+            <input
+              value={line}
+              onChange={(e) => {
+                setLine(e.target.value)
+                setError('')
+              }}
+              placeholder="午餐 28 或 收入 兼职 300"
+              maxLength={116}
+            />
+          </Field>
+          {error && (
+            <small role="alert" className="error">
+              {error}
+            </small>
+          )}
+          <button className="primary" disabled={!line.trim() || book.archived}>
+            核对这笔{book.shared ? '共同' : ''}收支
           </button>
+        </form>
+        {recent.length > 0 && (
+          <>
+            <h3>本月再记一笔</h3>
+            <small>按当前时间起草，不沿用旧备注、关联或分摊。</small>
+          </>
+        )}
+        {[...recent, ...list].map((t, i) => (
+          <div key={i}>
+            {i === recent.length && <h3 className="mb-2">常用模板</h3>}
+            <button
+              className="choice w-full"
+              disabled={book.archived}
+              onClick={() => {
+                const draft = repeatDraft(
+                  t,
+                  book.accounts.map((a) => a.name),
+                )
+                open({ kind: 'new', draft })
+              }}
+            >
+              <Mark name={t.title === '咖啡' ? '咖啡' : t.category || '餐饮'} />
+              <span className="min-w-0 truncate">{t.title}</span>
+              <span className="ml-auto">
+                {t.kind === '收入' ? '+' : ''}
+                {t.amount ? money(t.amount) : '自填'}
+              </span>
+              <CaretRight />
+            </button>
+          </div>
         ))}
       </div>
     </Modal>
   )
 }
 export function Inbox() {
-  const { book, open, report: r, money, space, go, index, act, refreshBooks } = useApp()
+  const { book, open, report: r, money, space, go, index, act, refreshBooks, user, hidden } = useApp()
   const [approvals, setApprovals] = useState<(api.Approval & { bookId: string; bookName?: string })[]>([])
   const [notices, setNotices] = useState<api.Notice[]>([])
   async function load() {
@@ -134,7 +202,8 @@ export function Inbox() {
         try {
           const ap = await api.books.listApprovals(b.id, { status: 'pending', limit: 50 })
           for (const x of ap.items || [])
-            if (x.status === 'pending') out.push({ ...x, bookId: b.id, bookName: b.name })
+            if (x.status === 'pending' && (x.kind !== 'goal' || x.reviewer_id === user.id))
+              out.push({ ...x, bookId: b.id, bookName: b.name })
         } catch {
           // 某个账本的审批不可见时跳过
         }
@@ -155,7 +224,12 @@ export function Inbox() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [index.bookId])
 
-  const kindName: Record<string, string> = { pairing: '配对确认', grant: '授权申请', plan: '存钱计划' }
+  const kindName: Record<string, string> = {
+    pairing: '配对确认',
+    grant: '授权申请',
+    plan: '存钱计划',
+    goal: '共同目标承诺',
+  }
   const pending = book.entries.filter((e) => e.status && e.status !== '已作废')
   const pendingGoals = book.goals.filter((g) => g.state === '待确认')
   return (
@@ -167,9 +241,10 @@ export function Inbox() {
           <b>
             {kindName[a.kind] || a.kind} · {a.bookName}
           </b>
-          <p>{a.summary}</p>
+          <p>{hidden && a.kind === 'goal' ? '请先显示金额，核对双方承诺后再决定。' : a.summary}</p>
           <div className="flex gap-2">
             <button
+              disabled={hidden && a.kind === 'goal'}
               className="primary"
               onClick={async () => {
                 const ok = await act(
@@ -185,13 +260,17 @@ export function Inbox() {
               同意
             </button>
             <button
+              disabled={hidden && a.kind === 'goal'}
               className="link"
               onClick={async () => {
                 const ok = await act(
                   () => api.books.decideApproval(a.bookId, a.id, 'reject', a.version, '暂不接受'),
                   '已拒绝',
                 )
-                if (ok) await load()
+                if (ok) {
+                  await load()
+                  await refreshBooks()
+                }
               }}
             >
               拒绝

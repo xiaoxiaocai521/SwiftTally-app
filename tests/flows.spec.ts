@@ -2,25 +2,28 @@ import { test, expect, type Page } from '@playwright/test'
 import { register } from './auth'
 const click = (page: Page, name: string | RegExp) =>
   page.getByRole('button', { name, exact: typeof name === 'string' }).click()
-test('两个独立账号通过邀请配对，双方均可切换到账本', async ({ page: p, browser }) => {
+async function pair(p: Page, other: Page) {
   await p.goto('/b/personal/together')
   await register(p)
   await click(p, '新建情侣本')
   await p.getByLabel('账本名称').fill('共同开销')
   await click(p, '创建并生成邀请码')
   const code = await p.getByTestId('invite-code').innerText()
+  await other.goto('/b/personal/together')
+  await register(other)
+  await click(other, /用邀请码加入/)
+  await other.getByLabel('邀请码', { exact: true }).fill(code)
+  await click(other, '核对邀请码')
+  await click(other, '确认加入')
+  await expect(other.getByRole('heading', { name: '消息中心' })).toBeVisible()
+  await p.goto('/inbox')
+  await click(p, '同意')
+  await expect(p.getByText('已同意', { exact: true })).toBeVisible()
+}
+test('两个独立账号通过邀请配对，双方均可切换到账本', async ({ page: p, browser }) => {
   const other = await browser.newPage()
   try {
-    await other.goto('/b/personal/together')
-    await register(other)
-    await click(other, /用邀请码加入/)
-    await other.getByLabel('邀请码', { exact: true }).fill(code)
-    await click(other, '核对邀请码')
-    await click(other, '确认加入')
-    await expect(other.getByRole('heading', { name: '消息中心' })).toBeVisible()
-    await p.goto('/inbox')
-    await click(p, '同意')
-    await expect(p.getByText('已同意', { exact: true })).toBeVisible()
+    await pair(p, other)
     for (const page of [p, other]) {
       await page.goto('/b/pair/together')
       await expect(page.locator('.bookname')).toContainText('共同开销')
@@ -31,6 +34,99 @@ test('两个独立账号通过邀请配对，双方均可切换到账本', async
     }
   } finally {
     await other.close()
+  }
+})
+
+test('双方都想去的心愿带入预算，核对承诺后成为共同存钱罐', async ({ page: a, browser }) => {
+  test.setTimeout(60000)
+  const b = await browser.newPage({ viewport: { width: 320, height: 800 } })
+  try {
+    await pair(a, b)
+    await a.goto('/b/pair/wishes')
+    await click(a, '新增心愿')
+    await a.getByLabel('心愿名称').fill('春天去看海')
+    await a.getByLabel('预算（元）').fill('5000')
+    await click(a, '保存心愿')
+    await expect(a.locator('.wishVote')).toContainText('等对方表态')
+    await expect(a.getByRole('button', { name: '发起共同存钱罐' })).toHaveCount(0)
+    await b.goto('/b/pair/wishes')
+    await click(b, '我也想去')
+    await click(b, '隐藏金额')
+    await expect(b.getByRole('button', { name: '发起共同存钱罐' })).toHaveCount(0)
+    await click(b, '显示金额')
+    await click(b, '发起共同存钱罐')
+    const modal = b.getByRole('dialog', { name: '共同存钱罐' })
+    await expect(modal.getByLabel('目标名称')).toHaveValue('春天去看海')
+    await expect(modal.getByLabel('目标金额')).toHaveValue('5000')
+    await modal.getByLabel('我承诺的出资比例').fill('60')
+    expect(await modal.evaluate((d) => d.scrollWidth - d.clientWidth)).toBeLessThanOrEqual(1)
+    await click(b, '请对方确认')
+    await expect(modal).toHaveCount(0)
+    await expect(b.getByRole('button', { name: '查看共同存钱罐' })).toBeVisible()
+    await a.goto('/b/pair/inbox')
+    const proposal = a.locator('.notice').filter({ hasText: '春天去看海' })
+    await expect(proposal).toContainText('60%')
+    await proposal.getByRole('button', { name: '同意' }).click()
+    await expect(a.getByText('已同意', { exact: true })).toBeVisible()
+    await a.goto('/b/pair/wishes')
+    await click(a, '查看共同存钱罐')
+    const detail = a.getByRole('dialog')
+    await expect(detail.getByText('我已留 / 承诺').locator('..')).toContainText('¥0.00 / ¥2,000.00')
+    await expect(detail.getByText('对方已留 / 承诺').locator('..')).toContainText('¥0.00 / ¥3,000.00')
+  } finally {
+    await b.close()
+  }
+})
+
+test('共同目标 60/40 承诺待对方确认，双方刷新后按各自视角查看', async ({ page: a, browser }) => {
+  test.setTimeout(60000)
+  const b = await browser.newPage({ viewport: { width: 390, height: 844 } })
+  try {
+    await pair(a, b)
+    await a.goto('/b/pair/goals')
+    await a.getByRole('button', { name: '新建目标' }).first().click()
+    await a.getByLabel('目标名称').fill('一起看海')
+    await a.getByLabel('目标金额').fill('5000')
+    await a.getByLabel('我承诺的出资比例').fill('60')
+    await click(a, '请对方确认')
+    await expect(a.getByRole('dialog')).toHaveCount(0)
+    await a.goto('/b/pair/inbox')
+    await expect(a.getByText(/核对共同目标.*一起看海/)).toBeVisible()
+    await expect(a.getByRole('button', { name: '同意', exact: true })).toHaveCount(0)
+    await b.goto('/b/pair/inbox')
+    const proposal = b.locator('.notice').filter({ hasText: '一起看海' })
+    await expect(proposal).toContainText('60%')
+    await expect(proposal).toContainText('40%')
+    await click(b, '隐藏金额')
+    await expect(b.getByText(/请先显示金额，核对双方承诺/)).toBeVisible()
+    await expect(b.locator('main')).not.toContainText('3000.00')
+    await expect(b.getByRole('button', { name: '同意', exact: true })).toBeDisabled()
+    await click(b, '显示金额')
+    await proposal.getByRole('button', { name: '同意' }).click()
+    await expect(b.getByText('已同意', { exact: true })).toBeVisible()
+    for (const user of [a, b]) {
+      await user.goto('/b/pair/goals')
+      await click(user, '查看目标')
+      const dialog = user.getByRole('dialog')
+      await expect(dialog).toContainText('已存 ¥0')
+      await expect(dialog.getByText('我已留 / 承诺').locator('..')).toContainText(
+        user === a ? '¥3,000.00' : '¥2,000.00',
+      )
+      await expect(dialog.getByText('对方已留 / 承诺').locator('..')).toContainText(
+        user === a ? '¥2,000.00' : '¥3,000.00',
+      )
+    }
+    await click(a, '存入')
+    await a.getByLabel('金额', { exact: true }).fill('123')
+    await click(a, '确认已存')
+    await expect(a.getByRole('dialog')).toHaveCount(0)
+    await b.reload()
+    await click(b, '查看目标')
+    const detail = b.getByRole('dialog')
+    await expect(detail.getByText('对方已留 / 承诺').locator('..')).toContainText('¥123.00 / ¥3,000.00')
+    await expect(detail.getByText('我已留 / 承诺').locator('..')).toContainText('¥0.00 / ¥2,000.00')
+  } finally {
+    await b.close()
   }
 })
 

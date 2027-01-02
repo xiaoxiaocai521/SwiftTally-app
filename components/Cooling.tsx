@@ -27,7 +27,8 @@ export default function Cooling() {
 
 function DecisionList() {
   const { items } = useBoard()
-  const { today, month, report, go, money } = useApp()
+  const { today, month, report, go, money, open } = useApp()
+  const [offerId, setOfferId] = useState('')
   const salary = salaryFor(items, month)
   const pay = salary && calculateSalary(salary.data)
   const [editing, setEditing] = useState<Purchase | 'new'>()
@@ -38,6 +39,7 @@ function DecisionList() {
     .sort((a, b) => a.data.until.localeCompare(b.data.until))
   const ready = waiting.filter((r) => r.data.until <= today)
   const passed = all.filter((r) => coolingState(r, today) === '已放弃')
+  const offer = passed.find((r) => r.id === offerId && !r.goal_id)
   const bought = all.filter((r) => r.entries.length)
   const rows = tab === '待考虑' ? waiting : tab === '待决定' ? ready : tab === '已买' ? bought : passed
   const price = sum(waiting, (r) => r.data.amount_minor)
@@ -59,12 +61,36 @@ function DecisionList() {
         </div>
         <Segment values={['待考虑', '待决定', '已买', '已放弃']} current={tab} choose={setTab} />
         <small>清单跨月保留，按今天判断是否到期。切换月份可以比较不同月份的工资与预算。</small>
+        {offer && (
+          <div className="notice stack" role="region" aria-label="放弃后的选择">
+            <b className="break-all">已放弃「{offer.data.title}」，要把一部分钱留给目标吗？</b>
+            <small>放弃已生效。预留是可选的，不记为收入或支出。</small>
+            <button
+              className="soft"
+              onClick={() => {
+                open({ kind: 'coolReserve', item: offer })
+                setOfferId('')
+              }}
+            >
+              为目标预留 · 最多 {money(offer.data.amount_minor)}
+            </button>
+            <button className="link" onClick={() => setOfferId('')}>
+              仅放弃购买
+            </button>
+          </div>
+        )}
+        {tab === '已买' && (
+          <button className="soft" onClick={() => go('reviews')}>
+            买后回访
+          </button>
+        )}
         {rows.map((item) => (
           <Decision
             key={item.id}
             item={item}
             pay={pay}
             available={afterBills}
+            dismissed={() => setOfferId(item.id)}
             edit={() => setEditing(item)}
           />
         ))}
@@ -145,15 +171,17 @@ function Decision({
   item,
   pay,
   available,
+  dismissed,
   edit,
 }: {
   item: Purchase
   pay?: PayResult
   available?: number
+  dismissed: () => void
   edit: () => void
 }) {
   const { save, busy } = useBoard()
-  const { open, today, index, money, month } = useApp()
+  const { open, today, index, money, month, book, go } = useApp()
   const d = item.data
   const state = coolingState(item, today)
   const waiting = state === '冷静中' || state === '待决定'
@@ -212,7 +240,10 @@ function Decision({
                 className="danger"
                 disabled={busy}
                 onClick={async () => {
-                  if (await save(item, { ...d, dismissed: true }, '已放弃购买，不计为收入')) setSkip(false)
+                  if (await save(item, { ...d, dismissed: true }, '已放弃购买，不计为收入')) {
+                    setSkip(false)
+                    dismissed()
+                  }
                 }}
               >
                 确认放弃
@@ -269,6 +300,24 @@ function Decision({
           <small>实际净支出 {money(netPaid(item))}</small>
           <LinkedEntry entry={item.entries[0]} />
         </>
+      )}
+      {item.goal_id ? (
+        <button
+          className="link"
+          onClick={() =>
+            book.goals.some((g) => g.id === item.goal_id)
+              ? open({ kind: 'goal', id: item.goal_id! })
+              : go('goals')
+          }
+        >
+          查看已关联的存钱目标
+        </button>
+      ) : (
+        state === '已放弃' && (
+          <button className="soft" disabled={busy} onClick={() => open({ kind: 'coolReserve', item })}>
+            为目标预留
+          </button>
+        )
       )}
       {state === '已放弃' && (
         <button

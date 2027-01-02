@@ -1843,6 +1843,14 @@ paths:
           pattern: ^[A-Za-z0-9_-]+$
         required: false
         description: 筛选条件 category_id
+      - name: category_name
+        in: query
+        schema: { type: string, minLength: 1 }
+        description: 精确匹配当前账本中的分类名，含同名子分类
+      - name: sort
+        in: query
+        schema: { type: string, enum: [time_desc, amount_desc], default: time_desc }
+        description: 默认按时间和 ID 倒序；金额倒序时以时间和 ID 倒序打破平局
       - name: q
         in: query
         schema:
@@ -1850,7 +1858,7 @@ paths:
           minLength: 1
           maxLength: 128
         required: false
-        description: 搜索文字
+        description: 按字面忽略大小写匹配商户、备注、编号、标签、分类或关联原单的商户与编号；日期范围只约束命中记录。
       - name: tag
         in: query
         schema:
@@ -5835,6 +5843,415 @@ paths:
           $ref: '#/components/responses/E429'
         '503':
           $ref: '#/components/responses/E503'
+  /api/v1/books/{book_id}/trips:
+    parameters:
+    - $ref: '#/components/parameters/PlannerBook'
+    get:
+      tags: [预算、日历与报表]
+      operationId: listTrips
+      summary: 按出发日倒序列出本账本的旅行
+      security: [{ WebSession: [] }]
+      responses:
+        '200':
+          description: 按出发日倒序列出本账本的旅行
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/TripList' } }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '422': { $ref: '#/components/responses/E422' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
+    post:
+      tags: [预算、日历与报表]
+      operationId: createTrip
+      summary: 新建旅行，If-Match 为 "0"
+      security: [{ WebSession: [] }]
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      - $ref: '#/components/parameters/CSRF'
+      - $ref: '#/components/parameters/Revision'
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/TripPlan' } }
+      responses:
+        '200':
+          description: 旅行 ID 和新版本，删除旅行后为 0
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/TripSaved' } }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '422': { $ref: '#/components/responses/E422' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
+  /api/v1/books/{book_id}/trips/expenses:
+    parameters:
+    - $ref: '#/components/parameters/PlannerBook'
+    get:
+      tags: [预算、日历与报表]
+      operationId: listTripExpenses
+      summary: 按账本日期查未关联的有效支出，起止均含，最多 30 条
+      security: [{ WebSession: [] }]
+      parameters:
+      - { name: from, in: query, required: true, schema: { type: string, format: date } }
+      - { name: to, in: query, required: true, schema: { type: string, format: date } }
+      - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        '200':
+          description: 按账本日期查未关联的有效支出，起止均含，最多 30 条
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/TripCandidates' } }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '422': { $ref: '#/components/responses/E422' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
+  /api/v1/books/{book_id}/trips/{trip_id}:
+    parameters:
+    - $ref: '#/components/parameters/PlannerBook'
+    - { name: trip_id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [预算、日历与报表]
+      operationId: getTrip
+      summary: 查看行程、照片 ID、关联支出及跨月退款和报销
+      security: [{ WebSession: [] }]
+      responses:
+        '200':
+          description: 查看行程、照片 ID、关联支出及跨月退款和报销
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/TripDetail' } }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '422': { $ref: '#/components/responses/E422' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
+    put:
+      tags: [预算、日历与报表]
+      operationId: editTrip
+      summary: 更新行程及预算，保留流水关联和照片
+      security: [{ WebSession: [] }]
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      - $ref: '#/components/parameters/CSRF'
+      - $ref: '#/components/parameters/Revision'
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/TripPlan' } }
+      responses:
+        '200':
+          description: 旅行 ID 和新版本，删除旅行后为 0
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/TripSaved' } }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '422': { $ref: '#/components/responses/E422' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
+    delete:
+      tags: [预算、日历与报表]
+      operationId: deleteTrip
+      summary: 删除旅行及照片，绝不删除原流水
+      security: [{ WebSession: [] }]
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      - $ref: '#/components/parameters/CSRF'
+      - $ref: '#/components/parameters/Revision'
+      responses:
+        '200':
+          description: 旅行 ID 和新版本，删除旅行后为 0
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/TripSaved' } }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '422': { $ref: '#/components/responses/E422' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
+  /api/v1/books/{book_id}/trips/{trip_id}/entries/{entry_id}:
+    parameters:
+    - $ref: '#/components/parameters/PlannerBook'
+    - { name: trip_id, in: path, required: true, schema: { type: string } }
+    - { name: entry_id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [预算、日历与报表]
+      operationId: linkTripExpense
+      summary: 关联同本原支出；请求头为旅行版本，正文为原单版本
+      security: [{ WebSession: [] }]
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      - $ref: '#/components/parameters/CSRF'
+      - $ref: '#/components/parameters/Revision'
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/TripLink' } }
+      responses:
+        '200':
+          description: 旅行 ID 和新版本，删除旅行后为 0
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/TripSaved' } }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '422': { $ref: '#/components/responses/E422' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
+    delete:
+      tags: [预算、日历与报表]
+      operationId: unlinkTripExpense
+      summary: 解除关联，保留原单
+      security: [{ WebSession: [] }]
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      - $ref: '#/components/parameters/CSRF'
+      - $ref: '#/components/parameters/Revision'
+      responses:
+        '200':
+          description: 旅行 ID 和新版本，删除旅行后为 0
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/TripSaved' } }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '422': { $ref: '#/components/responses/E422' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
+  /api/v1/books/{book_id}/trips/{trip_id}/photos:
+    parameters:
+    - $ref: '#/components/parameters/PlannerBook'
+    - { name: trip_id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [预算、日历与报表]
+      operationId: addTripPhoto
+      summary: 主动添加 JPEG 缩略图，服务器重编码去元数据
+      security: [{ WebSession: [] }]
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      - $ref: '#/components/parameters/CSRF'
+      - $ref: '#/components/parameters/Revision'
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/TripPhoto' } }
+      responses:
+        '200':
+          description: 旅行 ID 和新版本，删除旅行后为 0
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/TripSaved' } }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '422': { $ref: '#/components/responses/E422' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
+  /api/v1/books/{book_id}/trips/{trip_id}/photos/{photo_id}:
+    parameters:
+    - $ref: '#/components/parameters/PlannerBook'
+    - { name: trip_id, in: path, required: true, schema: { type: string } }
+    - { name: photo_id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [预算、日历与报表]
+      operationId: getTripPhoto
+      summary: 仅当前账本有效成员可读取照片
+      security: [{ WebSession: [] }]
+      responses:
+        '200':
+          description: 不缓存的 JPEG 缩略图
+          content:
+            image/jpeg: { schema: { type: string, format: binary } }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '422': { $ref: '#/components/responses/E422' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
+    delete:
+      tags: [预算、日历与报表]
+      operationId: removeTripPhoto
+      summary: 移除指定旅行照片
+      security: [{ WebSession: [] }]
+      parameters:
+      - $ref: '#/components/parameters/Idempotency'
+      - $ref: '#/components/parameters/CSRF'
+      - $ref: '#/components/parameters/Revision'
+      responses:
+        '200':
+          description: 旅行 ID 和新版本，删除旅行后为 0
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/TripSaved' } }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '422': { $ref: '#/components/responses/E422' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
+  /api/v1/books/{book_id}/yearbook:
+    get:
+      tags: [预算、日历与报表]
+      operationId: getYearbook
+      summary: 读取当前账本指定年份的个人年度报告或情侣回忆录
+      description: 个人本只限本人，共同本仅返回当前共同账本事实。以账本时区内实际发生日期汇总有效收支，退款和报销按各自发生日期分列，不回写原消费年度。目标预留按记录时间计净变化。约会按已完成计划计次，不按付款笔数计。禁止缓存。
+      security: [{ WebSession: [] }]
+      parameters:
+      - $ref: '#/components/parameters/PlannerBook'
+      - name: year
+        in: query
+        required: true
+        schema: { type: integer, minimum: 1000, maximum: 9999 }
+      responses:
+        '200':
+          description: 无记录时计数和金额为零，清单为空，无个人账户或流水备注。所有金额字段为十进制分字符串，避免年度求和损失精度。
+          headers:
+            Cache-Control:
+              schema: { type: string, example: 'private, no-store' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Yearbook' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '422': { $ref: '#/components/responses/E422' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
+  /api/v1/books/{book_id}/purchase-reviews:
+    get:
+      tags: [生活规划]
+      operationId: listPurchaseReviews
+      summary: 仅本人查看已满七个账本日的个人消费及分类感受
+      description: 按当地日历日计算，排除已作废、争议、已全退或完全报销的消费。按购买时间倒序返回最近十笔待回访和按回访时间倒序的最近二十笔已处理记录。分类统计覆盖全部有效评价，不计跳过。
+      security: [{ WebSession: [] }]
+      parameters:
+      - $ref: '#/components/parameters/PlannerBook'
+      responses:
+        '200':
+          description: 个人买后回访
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PurchaseReviews' }
+        '401': { $ref: '#/components/responses/E401' }
+        '404': { $ref: '#/components/responses/E404' }
+        '503': { $ref: '#/components/responses/E503' }
+  /api/v1/books/{book_id}/purchase-reviews/{entry_id}:
+    put:
+      tags: [生活规划]
+      operationId: savePurchaseReview
+      summary: 保存或更改一笔个人消费的评价，仅影响回访
+      description: If-Match 为回访版本，首次为 "0"。原单版本和净支出必须与列表一致，发生变化需重新读取。更正后的新版本不复用旧评价。
+      security: [{ WebSession: [] }]
+      parameters:
+      - $ref: '#/components/parameters/PlannerBook'
+      - { name: entry_id, in: path, required: true, schema: { type: string, minLength: 1 } }
+      - $ref: '#/components/parameters/Revision'
+      - $ref: '#/components/parameters/Idempotency'
+      - $ref: '#/components/parameters/CSRF'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [rating, entry_version, net_minor]
+              properties:
+                rating: { type: string, enum: [worth, neutral, regret, skip] }
+                entry_version: { type: integer, minimum: 1 }
+                net_minor: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: 新的回访版本
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [version]
+                properties:
+                  version: { type: integer, minimum: 1 }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '422': { $ref: '#/components/responses/E422' }
+        '503': { $ref: '#/components/responses/E503' }
+  /api/v1/books/{book_id}/cat-home:
+    get:
+      tags: [猫咪小屋]
+      operationId: getCatHome
+      summary: 读取当前个人或共同账本的小屋及已获得的纪念
+      description: 默认名栗子，初始版本为 0。每天首次成功记账最多获得一条小鱼干，按账本时区和实际记账日计算；任一存钱目标净预留达到目标额后永久解锁窗景。共同小屋不汇总个人账本。
+      security: [{ WebSession: [] }]
+      parameters:
+      - $ref: '#/components/parameters/PlannerBook'
+      responses:
+        '200':
+          description: 当前小屋
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CatHome' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '503': { $ref: '#/components/responses/E503' }
+    put:
+      tags: [猫咪小屋]
+      operationId: saveCatHome
+      summary: 更新当前小屋的昵称、装扮和摆件
+      description: 仅限当前账本的活跃成员；首次 If-Match 为 "0"。版本不匹配时重新读取，不覆盖另一人的改动。只变更外观，不影响账本交易、余额和预留。
+      security: [{ WebSession: [] }]
+      parameters:
+      - $ref: '#/components/parameters/PlannerBook'
+      - $ref: '#/components/parameters/Idempotency'
+      - $ref: '#/components/parameters/Revision'
+      - $ref: '#/components/parameters/CSRF'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+              - $ref: '#/components/schemas/CatStyle'
+              unevaluatedProperties: false
+      responses:
+        '200':
+          description: 已保存的小屋
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CatHome' }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '422': { $ref: '#/components/responses/E422' }
+        '503': { $ref: '#/components/responses/E503' }
   /api/v1/books/{book_id}/goals:
     get:
       tags:
@@ -6081,6 +6498,69 @@ paths:
           $ref: '#/components/responses/E429'
         '503':
           $ref: '#/components/responses/E503'
+  /api/v1/books/{book_id}/savings-plans:
+    get:
+      tags: [存钱试算与自动计划]
+      operationId: listManualSavingsPlans
+      summary: 读取个人目标已采纳的手动存钱计划
+      security: [{ WebSession: [] }]
+      parameters:
+      - $ref: '#/components/parameters/PlannerBook'
+      responses:
+        '200':
+          description: 本人账本的最新计划，按目标分组；不存在时返回空数组。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      allOf:
+                      - $ref: '#/components/schemas/ManualSavingsSchedule'
+                      - $ref: '#/components/schemas/ManualSavingsReceipt'
+        '401': { $ref: '#/components/responses/E401' }
+        '404': { $ref: '#/components/responses/E404' }
+        '503': { $ref: '#/components/responses/E503' }
+  /api/v1/books/{book_id}/goals/{goal_id}/savings-plan:
+    put:
+      tags: [存钱试算与自动计划]
+      operationId: saveManualSavingsPlan
+      summary: 采纳、替换或调整个人存钱计划的跳过期次
+      description: If-Match 首次用 "0"，后续传计划版本。仅限本人进行中的存钱目标。重试复用同一幂等键，不改变预留、流水或余额。
+      security: [{ WebSession: [] }]
+      parameters:
+      - $ref: '#/components/parameters/PlannerBook'
+      - name: goal_id
+        in: path
+        required: true
+        schema: { type: string }
+      - $ref: '#/components/parameters/Idempotency'
+      - $ref: '#/components/parameters/Revision'
+      - $ref: '#/components/parameters/CSRF'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+              - $ref: '#/components/schemas/ManualSavingsSchedule'
+              unevaluatedProperties: false
+      responses:
+        '200':
+          description: 目标标识与计划新版本
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ManualSavingsReceipt' }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '422': { $ref: '#/components/responses/E422' }
+        '503': { $ref: '#/components/responses/E503' }
   /api/v1/books/{book_id}/goals/{goal_id}/events:
     get:
       tags:
@@ -9076,6 +9556,227 @@ components:
       required: true
       description: 登录或查询会话时返回，仅本人站内会话使用。
   schemas:
+    TripSaved:
+      type: object
+      required: [id, version]
+      properties:
+        id: { type: string }
+        version: { type: integer, minimum: 0 }
+    TripSummary:
+      type: object
+      required: [id, version, title, start_day, end_day, budget_minor]
+      properties:
+        id: { type: string }
+        version: { type: integer, minimum: 1 }
+        title: { type: string, minLength: 1, maxLength: 48 }
+        start_day: { type: string, format: date }
+        end_day: { type: string, format: date }
+        budget_minor: { type: integer, minimum: 0, maximum: 999999999999 }
+    TripList:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/TripSummary' } }
+    TripItinerary:
+      type: array
+      maxItems: 64
+      items:
+        type: object
+        additionalProperties: false
+        required: [day, title]
+        properties:
+          day: { type: string, format: date }
+          title: { type: string, minLength: 1, maxLength: 100 }
+    TripPlan:
+      type: object
+      additionalProperties: false
+      required: [title, start_day, end_day, budget_minor, itinerary]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 48 }
+        start_day: { type: string, format: date }
+        end_day: { type: string, format: date }
+        budget_minor: { type: integer, minimum: 0, maximum: 999999999999 }
+        itinerary: { $ref: '#/components/schemas/TripItinerary' }
+    TripExpense:
+      type: object
+      required: [id, version, day, merchant, category, amount_minor]
+      properties:
+        id: { type: string }
+        version: { type: integer, minimum: 1 }
+        day: { type: string, format: date }
+        merchant: { type: string }
+        category: { type: string }
+        amount_minor: { type: integer, minimum: 1 }
+    TripCandidates:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, maxItems: 30, items: { $ref: '#/components/schemas/TripExpense' } }
+        next_cursor: { type: string }
+    TripLink:
+      type: object
+      additionalProperties: false
+      required: [entry_version]
+      properties:
+        entry_version: { type: integer, minimum: 1 }
+    TripPhoto:
+      type: object
+      additionalProperties: false
+      required: [jpeg_base64]
+      properties:
+        jpeg_base64: { type: string, contentEncoding: base64, contentMediaType: image/jpeg, maxLength: 349528, description: 最长边 768 像素且解码后不超过 256 KiB }
+    TripLine:
+      allOf:
+      - $ref: '#/components/schemas/TripExpense'
+      - type: object
+        required: [origin_id, kind, status, disputed, splits]
+        properties:
+          origin_id: { type: [string, 'null'] }
+          kind: { type: string, enum: [expense, refund, reimbursement] }
+          status: { type: string, enum: [posted, voided, disputed, pending_review] }
+          disputed: { type: boolean }
+          splits:
+            type: array
+            description: 只含有效无争议的分摊，退款已是负值。
+            items:
+              type: object
+              required: [mine, paid_minor, share_minor]
+              properties:
+                mine: { type: boolean }
+                paid_minor: { type: integer }
+                share_minor: { type: integer }
+    TripDetail:
+      allOf:
+      - $ref: '#/components/schemas/TripSummary'
+      - type: object
+        required: [itinerary, photos, lines]
+        properties:
+          itinerary: { $ref: '#/components/schemas/TripItinerary' }
+          photos: { type: array, maxItems: 12, items: { type: string } }
+          lines: { type: array, items: { $ref: '#/components/schemas/TripLine' } }
+    Yearbook:
+      type: object
+      additionalProperties: false
+      required: [year, kind, totals, months, categories, goal_events, reserved_delta_minor, reached, milestones, pair]
+      properties:
+        year: { type: integer, minimum: 1000, maximum: 9999 }
+        kind: { type: string, enum: [personal, pair] }
+        totals:
+          type: object
+          additionalProperties: false
+          required: [entries, days, expense_minor, refund_minor, reimbursement_minor, income_minor]
+          properties:
+            entries: { type: integer, minimum: 0 }
+            days: { type: integer, minimum: 0, maximum: 366 }
+            expense_minor: { type: string, pattern: '^[0-9]+$' }
+            refund_minor: { type: string, pattern: '^[0-9]+$' }
+            reimbursement_minor: { type: string, pattern: '^[0-9]+$' }
+            income_minor: { type: string, pattern: '^[0-9]+$' }
+        months:
+          type: array
+          maxItems: 12
+          description: 仅返回有有效收支记录的月份，按月升序。
+          items:
+            type: object
+            additionalProperties: false
+            required: [month, entries]
+            properties:
+              month: { type: integer, minimum: 1, maximum: 12 }
+              entries: { type: integer, minimum: 1 }
+        categories:
+          type: array
+          maxItems: 5
+          description: 支出分类按支出原额降序，不扣除退款或报销回款。
+          items:
+            type: object
+            additionalProperties: false
+            required: [name, amount_minor]
+            properties:
+              name: { type: string }
+              amount_minor: { type: string, pattern: '^[0-9]+$' }
+        goal_events: { type: integer, minimum: 0 }
+        reserved_delta_minor: { type: string, pattern: '^-?[0-9]+$' }
+        reached: { type: integer, minimum: 0, description: 按现有目标额回溯首次存满的储蓄类目标数 }
+        milestones:
+          type: array
+          maxItems: 6
+          items:
+            type: object
+            additionalProperties: false
+            required: [day, name]
+            properties:
+              day: { type: string, format: date }
+              name: { type: string }
+        pair:
+          description: 个人本固定为 null；共同本仅统计已完成计划，共同心愿为其中双方都想去的心愿。
+          type: [object, 'null']
+          additionalProperties: false
+          required: [dates, wishes, memory_count, memories]
+          properties:
+            dates: { type: integer, minimum: 0 }
+            wishes: { type: integer, minimum: 0 }
+            memory_count: { type: integer, minimum: 0 }
+            memories:
+              type: array
+              maxItems: 12
+              description: 最近十二段共同回忆，不含备注或地点。
+              items:
+                type: object
+                additionalProperties: false
+                required: [day, memory]
+                properties:
+                  day: { type: string, format: date }
+                  memory: { type: string, minLength: 1, maxLength: 500 }
+    PurchaseReview:
+      type: object
+      additionalProperties: false
+      required: [id, entry_version, occurred_at, merchant, category, net_minor, rating, version, updated_at]
+      properties:
+        id: { type: string }
+        entry_version: { type: integer, minimum: 1 }
+        occurred_at: { type: string, format: date-time }
+        merchant: { type: string }
+        category: { type: string }
+        net_minor: { type: integer, minimum: 1 }
+        rating: { enum: [worth, neutral, regret, skip, null] }
+        version: { type: [integer, 'null'], minimum: 1 }
+        updated_at: { type: [string, 'null'], format: date-time }
+    PurchaseReviews:
+      type: object
+      required: [pending, history, categories]
+      properties:
+        pending: { type: array, maxItems: 10, items: { $ref: '#/components/schemas/PurchaseReview' } }
+        history: { type: array, maxItems: 20, items: { $ref: '#/components/schemas/PurchaseReview' } }
+        categories:
+          type: array
+          items:
+            type: object
+            required: [category, worth, neutral, regret]
+            properties:
+              category: { type: string }
+              worth: { type: integer, minimum: 0 }
+              neutral: { type: integer, minimum: 0 }
+              regret: { type: integer, minimum: 0 }
+    CatStyle:
+      type: object
+      required: [name, collar, mat, furniture]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 12 }
+        collar: { type: string, enum: [none, bow, bell] }
+        mat: { type: string, enum: [mint, peach, sky] }
+        furniture: { type: string, enum: [plant, lamp, books] }
+    CatHome:
+      allOf:
+      - $ref: '#/components/schemas/CatStyle'
+      - type: object
+        required: [version, fish, fish_today, has_window, time_of_day]
+        properties:
+          version: { type: integer, minimum: 0 }
+          fish: { type: integer, minimum: 0 }
+          fish_today: { type: boolean }
+          has_window: { type: boolean }
+          time_of_day: { type: string, enum: [morning, day, night] }
+      unevaluatedProperties: false
     FieldError:
       type: object
       properties:
@@ -10343,6 +11044,7 @@ components:
         kind: { type: string, enum: [calendar, date, salary, cool] }
         version: { type: integer, minimum: 1 }
         author_id: { type: string }
+        goal_id: { type: string, description: 共同心愿提案或已放弃物品的预留关联，拒绝或过期后可重新发起心愿提案 }
         likes: { type: array, items: { type: string }, uniqueItems: true, maxItems: 2 }
         data: { $ref: '#/components/schemas/PlannerData' }
         entries:
@@ -13195,208 +13897,111 @@ components:
       required:
       - member_id
       - amount_minor
+    ManualSavingsSchedule:
+      type: object
+      description: 只保存用户采纳的期次，不包含工资或生活开销参数。发薪日遇短月截到月末，跳过日期必须是期次的子集。
+      required: [mode, payday, dates, amounts_minor, saved_minor, skipped]
+      properties:
+        mode: { type: integer, enum: [0, 1, 2], description: 依次为轻松、按期、提前 }
+        payday: { type: integer, minimum: 1, maximum: 31 }
+        dates:
+          type: array
+          minItems: 1
+          maxItems: 600
+          uniqueItems: true
+          items: { type: string, format: date }
+        amounts_minor:
+          type: array
+          description: 对应 dates 各期的非负整数分，至少一期非零，总和不能超过采纳时目标缺口。
+          minItems: 1
+          maxItems: 600
+          items: { $ref: '#/components/schemas/PlannerAmount' }
+        saved_minor: { $ref: '#/components/schemas/PlannerAmount' }
+        skipped:
+          type: array
+          uniqueItems: true
+          maxItems: 600
+          items: { type: string, format: date }
+    ManualSavingsReceipt:
+      type: object
+      required: [goal_id, version]
+      properties:
+        goal_id: { type: string }
+        version: { type: integer, minimum: 1 }
     GoalInput:
       type: object
-      properties:
-        name:
-          type: string
-          minLength: 1
-          maxLength: 48
-        mode:
-          type: string
-          enum:
-          - save
-          - spend
-          - combined
-        start_on:
-          type: string
-          format: date
-        target_minor:
-          type: integer
-          minimum: 1
-          maximum: 9007199254740991
-          description: 人民币分，整数。
-        cap_minor:
-          type: integer
-          minimum: 1
-          maximum: 9007199254740991
-          description: 人民币分，整数。
-        deadline:
-          type: string
-          format: date
-        priority:
-          type: integer
-          minimum: 0
-          maximum: 9007199254740991
-          description: 数值越小越先分配。相同优先级按截止日、目标 ID 稳定排序。
-        pledges:
-          type: array
-          items:
-            $ref: '#/components/schemas/Pledge'
-          maxItems: 500
       additionalProperties: false
-      required:
-      - name
-      - mode
-      - start_on
-      - priority
-      description: save 必须给 target_minor，spend 必须给 cap_minor，combined 两项都给。共同承诺合计匹配目标。
-      allOf:
-      - if:
-          properties:
-            mode:
-              enum:
-              - save
-              - combined
-        then:
-          required:
-          - target_minor
-      - if:
-          properties:
-            mode:
-              enum:
-              - spend
-              - combined
-        then:
-          required:
-          - cap_minor
+      required: [name, mode]
+      description: 共同本 saving 或 combo 可传 pledge_percent。双方可见提案，对方同意后生效。不得同时传旧版个人承诺。
+      properties:
+        name: { type: string, minLength: 1, maxLength: 48 }
+        mode: { type: string, enum: [saving, spending, combo] }
+        target_minor: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        cap_minor: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        deadline: { type: string, format: date }
+        priority: { type: integer }
+        pledge_percent: { type: integer, minimum: 0, maximum: 100, description: 发起人承担的整数百分比 }
+        wish:
+          $ref: '#/components/schemas/PlannerRef'
+          description: 关联双方都想去且未排期的心愿，须为共同 saving 目标并包含 pledge_percent；沿用名称和已有预算，需对方审核。
+        pledge_minor: { type: integer, minimum: 0, description: 旧版个人承诺金额，默认不公开 }
+        publish_pledge: { type: boolean }
     Goal:
       type: object
-      properties:
-        id:
-          type: string
-          minLength: 1
-          maxLength: 96
-          pattern: ^[A-Za-z0-9_-]+$
-        version:
-          type: integer
-          minimum: 1
-          maximum: 9007199254740991
-        state:
-          type: string
-          enum:
-          - pending
-          - active
-          - paused
-          - reached
-          - using
-          - archived
-        definition:
-          $ref: '#/components/schemas/GoalInput'
-        reserved_minor:
-          oneOf:
-          - type: integer
-            minimum: 0
-            maximum: 9007199254740991
-            description: 人民币分，整数。
-          - type: string
-            pattern: ^[1-9][0-9]{15,}$
-          description: 汇总值仅在超出安全整数范围时使用十进制整数字符串。
-        spent_minor:
-          oneOf:
-          - type: integer
-            minimum: -9007199254740991
-            maximum: 9007199254740991
-            description: 人民币分，整数。
-          - type: string
-            pattern: ^-?[1-9][0-9]{15,}$
-          description: 汇总值仅在超出安全整数范围时使用十进制整数字符串。
-        gap_minor:
-          oneOf:
-          - type: integer
-            minimum: 0
-            maximum: 9007199254740991
-            description: 人民币分，整数。
-          - type: string
-            pattern: ^[1-9][0-9]{15,}$
-          description: 汇总值仅在超出安全整数范围时使用十进制整数字符串。
       additionalProperties: false
-      required:
-      - id
-      - version
-      - state
-      - definition
-      - reserved_minor
-      - spent_minor
+      required: [id, version, state, name, mode, target_minor, cap_minor, reserved_minor, spent_minor, remaining_minor]
+      properties:
+        id: { type: string }
+        version: { type: integer, minimum: 1 }
+        state: { type: string, enum: [pending, active, paused, reached, using, archived] }
+        name: { type: string }
+        mode: { type: string, enum: [saving, spending, combo] }
+        target_minor: { type: integer }
+        cap_minor: { type: integer }
+        priority: { type: integer }
+        deadline: { type: string, format: date }
+        reserved_minor: { type: integer, description: 实际预留或声明的净额，不含出资承诺 }
+        spent_minor: { type: integer }
+        remaining_minor: { type: integer }
+        published_pledge_minor: { type: integer, description: 共同本已公开承诺的合计 }
+        pledge_status: { type: string, enum: [pending, approved, rejected, expired] }
+        my_pledge_percent: { type: integer, minimum: 0, maximum: 100 }
+        my_pledge_minor: { type: integer, description: 比例提案中当前登录成员的承诺金额 }
+        partner_pledge_minor: { type: integer, description: 比例提案中另一成员的承诺金额 }
     GoalPage:
       type: object
+      required: [items]
       properties:
         items:
           type: array
-          items:
-            $ref: '#/components/schemas/Goal'
-          maxItems: 500
-        next_cursor:
-          type: string
-          minLength: 1
-          maxLength: 512
-      additionalProperties: false
-      required:
-      - items
-      description: 无后续页时省略 next_cursor。
+          items: { $ref: '#/components/schemas/Goal' }
+        next_cursor: { type: string }
     UpdateGoalInput:
       type: object
-      properties:
-        definition:
-          $ref: '#/components/schemas/GoalInput'
-        state:
-          type: string
-          enum:
-          - active
-          - paused
-          - using
-          - archived
+      minProperties: 1
       additionalProperties: false
-      required:
-      - definition
-      - state
+      description: 待审批或未获同意的目标不能修改，已确认的承诺不可单方面变更目标金额。
+      properties:
+        name: { type: string }
+        target_minor: { type: integer }
+        cap_minor: { type: integer }
+        deadline: { type: string, description: YYYY-MM-DD 或空字符串清除 }
+        priority: { type: integer }
+        state: { type: string, enum: [active, paused, reached, using, archived] }
     GoalEvent:
       type: object
-      properties:
-        id:
-          type: string
-          minLength: 1
-          maxLength: 96
-          pattern: ^[A-Za-z0-9_-]+$
-        member_id:
-          type: string
-          minLength: 1
-          maxLength: 96
-          pattern: ^[A-Za-z0-9_-]+$
-        type:
-          type: string
-          enum:
-          - reserve
-          - release
-          - move
-          - spend
-          - restore
-          - declare
-        amount_minor:
-          type: integer
-          minimum: 1
-          maximum: 9007199254740991
-          description: 人民币分，整数。
-        occurred_at:
-          type: string
-          format: date-time
-        entry_id:
-          type: string
-          minLength: 1
-          maxLength: 96
-          pattern: ^[A-Za-z0-9_-]+$
-        goal_version:
-          type: integer
-          minimum: 1
-          maximum: 9007199254740991
+      required: [id, goal_id, type, delta_minor, created_at]
       additionalProperties: false
-      required:
-      - id
-      - member_id
-      - type
-      - amount_minor
-      - occurred_at
-      - goal_version
+      properties:
+        id: { type: string }
+        goal_id: { type: string }
+        member_id: { type: string }
+        is_mine: { type: boolean, description: 事件列表中标识是否为当前成员 }
+        type: { type: string, enum: [reserve, release, move, restore, declare] }
+        delta_minor: { type: integer }
+        created_at: { type: string, format: date-time }
+        account_id: { type: string, description: 仅个人本 }
+        source_ref: { type: string, description: 仅个人本 }
     GoalEventPage:
       type: object
       properties:
@@ -13416,6 +14021,10 @@ components:
     RecordGoalEventInput:
       type: object
       properties:
+        cooling:
+          $ref: '#/components/schemas/PlannerRef'
+          description: 关联已放弃且没有购买记录的个人物品，限 reserve，须同时传 account_id 和 expected_free_minor，每项只能预留一次。
+        expected_free_minor: { type: integer, description: 确认界面所见账户自由余额（分），若发生变化则拒绝写入 }
         type:
           type: string
           enum:
@@ -14332,7 +14941,7 @@ components:
       additionalProperties: false
       required:
       - row_no
-      description: 允许不完整行供预检。外部编号用文本。已识别还款须补齐期次分配。
+      description: CSV 支持 expense、income、transfer、refund。退款必须指定 original_external_id 指向原支出，缺失或不支持的类型需核对，不可当支出入账。
     ImportFinding:
       type: object
       properties:
@@ -14370,7 +14979,9 @@ components:
       - state
     Batch:
       type: object
+      description: 预检仅统计可入账行，提交后按实际成功行汇总。expense_minor 是扣除退款后的净支出。部分失败返回 partial 和行级错误信息。
       properties:
+        source: { type: string }
         id:
           type: string
           minLength: 1
@@ -14446,6 +15057,7 @@ components:
           minLength: 1
           maxLength: 128
         source_account_id:
+          description: 显式指定时整批使用该来源账户；通用 CSV 省略时按每行账户分别去重和关联原事件号。
           type: string
           minLength: 1
           maxLength: 96
@@ -14459,7 +15071,6 @@ components:
       additionalProperties: false
       required:
       - source
-      - source_account_id
       - rows
     CommitImportInput:
       type: object

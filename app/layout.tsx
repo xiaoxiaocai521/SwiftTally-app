@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from 'next'
+import { OfflineRegistration } from '@/components/OfflineRegistration'
 import './globals.css'
 import './responsive.css'
 import './controls.css'
@@ -8,6 +9,8 @@ import './planning.css'
 export const metadata: Metadata = {
   title: '爪爪记账 · SwiftTally',
   description: '记日常收支，和伴侣分账，为目标攒钱。',
+  appleWebApp: { capable: true, title: '爪爪记账' },
+  icons: { apple: '/offline-192.png' },
 }
 export const viewport: Viewport = {
   width: 'device-width',
@@ -18,7 +21,10 @@ export const viewport: Viewport = {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="zh-CN">
-      <body>{children}</body>
+      <body>
+        {children}
+        <OfflineRegistration />
+      </body>
     </html>
   )
 }

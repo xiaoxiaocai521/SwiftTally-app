@@ -14,6 +14,9 @@ import {
   Target,
   PawPrint,
   Lightning,
+  MapTrifold,
+  BookOpenText,
+  Scan,
 } from '@phosphor-icons/react'
 import { dayLabel, monthOf, reserve, spentOn, together, days, type Goal } from '@/lib/ledger'
 import { useApp } from './context'
@@ -50,14 +53,21 @@ export function Hero() {
         {money(r.budget && !book.shared ? Math.abs(value) : value)}
       </button>
       {space.decorations && (
-        <div className="mascot">
+        <button
+          type="button"
+          className="mascot"
+          aria-label="打开猫咪小屋"
+          aria-haspopup="dialog"
+          title="猫咪小屋"
+          onClick={() => open({ kind: 'catHome' })}
+        >
           <Cat wink />
           <Sparkle className="star1" weight="fill" />
           <Sparkle className="star2" weight="fill" />
           <Sparkle className="star3" />
           <PawPrint className="paw1" weight="fill" />
           <PawPrint className="paw2" weight="fill" />
-        </div>
+        </button>
       )}
       {book.shared ? (
         <div className="between herofig">
@@ -198,10 +208,10 @@ export function GoalCard({ goal: g }: { goal: Goal }) {
       </button>
       <button
         className="soft mt-5 w-full"
-        onClick={() => open({ kind: g.target && !book.shared ? 'forecast' : 'goal', id: g.id })}
+        onClick={() => open({ kind: g.target && !book.shared && !g.plan ? 'forecast' : 'goal', id: g.id })}
       >
         <Calculator size={19} />
-        {g.target && !book.shared ? '存钱试算' : '查看目标'}
+        {g.plan ? '查看存钱计划' : g.target && !book.shared ? '存钱试算' : '查看目标'}
       </button>
     </section>
   )
@@ -256,7 +266,7 @@ export function Rail() {
   )
 }
 export function Home() {
-  const { space, report, go, open, month, today } = useApp()
+  const { space, report, go, open, month, today, book } = useApp()
   const [q, setQ] = useState('')
   function ask() {
     go('assistant', { question: q.trim() })
@@ -265,6 +275,20 @@ export function Home() {
   return (
     <div className="home">
       <Hero />
+      {!book.archived && (
+        <div className="flex items-center gap-2">
+          <button className="soft flex-1" onClick={() => open({ kind: 'templates' })}>
+            <Lightning size={19} weight="duotone" />
+            快捷记账
+          </button>
+          {!book.shared && (
+            <button className="soft flex-1" onClick={() => open({ kind: 'receipt' })}>
+              <Scan size={19} />
+              截图起草
+            </button>
+          )}
+        </div>
+      )}
       <PlanShortcuts />
       {space.assistant ? (
         <form
@@ -323,6 +347,26 @@ export function PlanShortcuts({ pair }: { pair?: boolean }) {
         <span>
           <strong>{shared ? '约会心愿池' : '消费冷静期'}</strong>
           <small>{shared ? '一起选下次约会' : '想买的先放一放'}</small>
+        </span>
+        <CaretRight size={16} />
+      </button>
+      <button onClick={() => go('trips', { scope: shared ? 'pair' : 'personal' })}>
+        <span className="mark">
+          <MapTrifold size={24} weight="duotone" />
+        </span>
+        <span>
+          <strong>旅行账本</strong>
+          <small>行程、预算与花费</small>
+        </span>
+        <CaretRight size={16} />
+      </button>
+      <button onClick={() => go('yearbook', { scope: shared ? 'pair' : 'personal' })}>
+        <span className="mark peach">
+          <BookOpenText size={24} weight="duotone" />
+        </span>
+        <span>
+          <strong>年度回顾</strong>
+          <small>{shared ? '一起走过的日子' : '回看这一年的收获'}</small>
         </span>
         <CaretRight size={16} />
       </button>

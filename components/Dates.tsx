@@ -230,6 +230,18 @@ export function DateCard({
           {d.memory && <p>{d.memory}</p>}
         </div>
       )}
+      {inPool && item.goal_id && (
+        <button
+          className="soft"
+          onClick={() =>
+            book.goals.some((g) => g.id === item.goal_id)
+              ? open({ kind: 'goal', id: item.goal_id! })
+              : go('goals')
+          }
+        >
+          查看共同存钱罐
+        </button>
+      )}
       {!day ? (
         <>
           <div className="between wishVote">
@@ -253,6 +265,11 @@ export function DateCard({
             <button className="soft" onClick={() => edit({ item, day: today })}>
               <CalendarPlus size={20} />
               安排约会
+            </button>
+          )}
+          {inPool && both && canWrite && !item.goal_id && (
+            <button className="soft" disabled={busy} onClick={() => open({ kind: 'createGoal', wish: item })}>
+              发起共同存钱罐
             </button>
           )}
         </>

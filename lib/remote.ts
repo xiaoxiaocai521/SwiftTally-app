@@ -130,6 +130,7 @@ export type RemoteIndex = {
   names: NameIndex
   accountId: Record<string, string>
   accountVersion: Record<string, number>
+  reserveFree: Record<string, number | null>
   categoryId: Record<string, string>
   categories: api.Category[]
   categoryVersion: Record<string, number>
@@ -162,6 +163,7 @@ const emptyIndex = (bookId: string): RemoteIndex => ({
   names: { account: {}, category: {} },
   accountId: {},
   accountVersion: {},
+  reserveFree: {},
   categoryId: {},
   categories: [],
   categoryVersion: {},
@@ -340,6 +342,7 @@ export async function loadBook(
     book.accounts = accs.map((a): LocalAccount => {
       idx.accountId[a.name] = a.id
       idx.accountVersion[a.name] = a.version
+      if (a.class === 'ordinary' && !a.archived) idx.reserveFree[a.id] = a.free_minor ?? null
       names.account[a.id] = a.name
       return {
         name: a.name,
@@ -425,11 +428,17 @@ export async function loadBook(
   }
 
   // 目标
+  const plans = new Map(
+    !shared && goalRows.length
+      ? (await api.goals.listPlans(bookId, signal)).items.map((plan) => [plan.goal_id, plan] as const)
+      : [],
+  )
   book.goals = await Promise.all(
     goalRows.map(async (g): Promise<Goal> => {
       idx.goalVersion[g.id] = g.version
       idx.goalMode[g.id] = g.mode
-      const events = await fetchAll(() => api.goals.listEvents(bookId, g.id))
+      const events = await fetchAll((cursor) => api.goals.listEvents(bookId, g.id, cursor))
+      const plan = plans.get(g.id)
       return {
         id: g.id,
         name: g.name,
@@ -437,13 +446,29 @@ export async function loadBook(
         cap: g.cap_minor || 0,
         start: month + '-01',
         deadline: g.deadline || '',
+        reserved: api.minor(g.reserved_minor),
+        ratio: g.my_pledge_percent,
+        pledgeStatus: g.pledge_status,
+        pledge:
+          shared && g.my_pledge_minor != null && g.partner_pledge_minor != null
+            ? { mine: g.my_pledge_minor, partner: g.partner_pledge_minor }
+            : undefined,
+        plan: plan && {
+          version: plan.version,
+          mode: plan.mode,
+          payday: plan.payday,
+          dates: plan.dates,
+          amounts: plan.amounts_minor,
+          saved: plan.saved_minor,
+          skipped: plan.skipped,
+        },
         events: events.map((ev) => {
           const delta = Number(ev.delta_minor ?? ev.amount_minor ?? 0)
           return {
             date: fromApiTime(String(ev.occurred_at || ev.created_at || '')).slice(0, 10),
-            amount: ev.type === 'release' ? -Math.abs(delta) : delta,
-            account: '',
-            other: !!ev.member_id && ev.member_id !== selfId,
+            amount: ev.type === 'release' || ev.type === 'move' ? -Math.abs(delta) : delta,
+            account: ev.account_id ? names.account[ev.account_id] || '' : '',
+            other: shared && ev.is_mine === false,
           }
         }),
         state: goalStateFromApi[g.state] || '进行中',

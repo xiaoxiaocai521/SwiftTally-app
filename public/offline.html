@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#fcfaf3" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; form-action 'none'; base-uri 'none'"
+    />
+    <title>离线草稿 · 爪爪记账</title>
+    <link rel="stylesheet" href="/offline.css" />
+    <link rel="icon" href="/offline-192.png" />
+    <script type="module" src="/offline-page.mjs"></script>
+  </head>
+  <body>
+    <main>
+      <header><img src="/offline-192.png" width="36" height="36" alt="" />爪爪记账</header>
+      <section>
+        <h1>先留一笔草稿</h1>
+        <p id="note">正在检查本机离线设置…</p>
+        <form autocomplete="off" hidden>
+          <div class="row">
+            <label
+              >类型
+              <select id="kind">
+                <option>支出</option>
+                <option>收入</option>
+              </select>
+            </label>
+            <label
+              >金额（元）
+              <input id="amount" inputmode="decimal" maxlength="13" placeholder="0.00" required />
+            </label>
+          </div>
+          <label>用途（可选）<input id="title" maxlength="80" placeholder="例如：早餐" /></label>
+          <label>发生时间（北京时间）<input id="time" type="datetime-local" required /></label>
+          <button type="submit">保存离线草稿</button>
+        </form>
+        <p role="status" aria-live="polite" id="result"></p>
+        <a href="/b/personal">联网后返回个人账本核对</a>
+      </section>
+      <footer>草稿仅留在此浏览器，清理网站数据会丢失。不会自动入账。</footer>
+    </main>
+  </body>
+</html>

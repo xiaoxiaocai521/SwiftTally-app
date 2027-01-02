@@ -43,7 +43,15 @@ export type Rule = {
 }
 export type Budget = { total: number; limits: Record<string, number> }
 export type Reservation = { date: string; amount: number; account: string; other?: boolean }
-export type Plan = { mode: number; dates: string[]; amounts: number[]; saved: number; skipped: string[] }
+export type Plan = {
+  version: number
+  mode: number
+  payday: number
+  dates: string[]
+  amounts: number[]
+  saved: number
+  skipped: string[]
+}
 export type Goal = {
   id: string
   name: string
@@ -54,6 +62,9 @@ export type Goal = {
   events: Reservation[]
   state: '进行中' | '暂停' | '归档' | '待确认'
   ratio?: number
+  pledge?: { mine: number; partner: number }
+  pledgeStatus?: 'pending' | 'approved' | 'rejected' | 'expired'
+  reserved?: number
   plan?: Plan
 }
 export type Item = {
@@ -255,6 +266,8 @@ export function together(b: Book, rows?: Entry[]) {
   return { total, paid, share, net: paid - share - settled, settled }
 }
 export function reserve(b: Book, g: Goal, account?: string) {
+  // 远端汇总覆盖整个目标，不能从只加载了部分事件的列表反推已存快照。
+  if (!account && g.reserved !== undefined) return g.reserved
   const assigned = sum(
     g.events.filter((e) => !account || e.account === account),
     (e) => e.amount,

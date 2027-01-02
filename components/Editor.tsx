@@ -21,6 +21,7 @@ import { Cat } from './Art'
 import { Field, Info, Modal, Segment } from './UI'
 import * as api from '@/lib/api'
 import { postItem, reviseItem } from '@/lib/remote'
+import { saveOfflineEntry } from '@/lib/offline'
 
 export function EntryEditor({
   draft,
@@ -182,6 +183,15 @@ export function EntryEditor({
       const data = JSON.stringify(row)
       if (intent.current?.data !== data) intent.current = { data, key: api.newIdempotencyKey() }
       const requestKey = intent.current.key
+
+      if (!navigator.onLine) {
+        if (edit || book.shared) throw Error('更正和共同账本需要联网，请保留此页后重试')
+        await saveOfflineEntry(user.id, index.bookId, row, requestKey)
+        if (!draft) sessionStorage.removeItem(cacheKey)
+        close()
+        notify('离线草稿已存本机，联网后请逐笔核对，尚未入账')
+        return
+      }
 
       // 远端：财务计算与入账都在 Go 账务服务完成
       const ok = await act(async () => {
@@ -400,7 +410,10 @@ export function EntryEditor({
                   {k}
                 </button>
               ))}
-              <button className="minor ml-auto" onClick={() => open({ kind: 'templates' })}>
+              <button className="minor ml-auto" onClick={() => open({ kind: 'receipt' })}>
+                截图起草
+              </button>
+              <button className="minor" onClick={() => open({ kind: 'templates' })}>
                 常用模板
               </button>
             </div>

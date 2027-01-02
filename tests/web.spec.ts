@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test'
-import { register } from './auth'
+import { login, register } from './auth'
 const btn = (p: Page, name: string | RegExp) =>
   p.getByRole('button', { name, exact: typeof name === 'string' })
 
@@ -63,9 +63,9 @@ test('手机端新增、刷新、更正和作废', async ({ page: p }) => {
   await expect(hero).toContainText('0.00')
 })
 
-test('创建目标并试算，原有存款保持不变', async ({ page: p }) => {
+test('创建目标并试算，原有存款保持不变，换设备可恢复已采用计划', async ({ page: p, browser }) => {
   await p.goto('/b/personal/goals')
-  await register(p)
+  const user = await register(p)
   await btn(p, '新建目标').first().click()
   await p.getByLabel('目标名称').fill('旅行')
   await p.getByLabel('目标金额').fill('4200')
@@ -76,6 +76,7 @@ test('创建目标并试算，原有存款保持不变', async ({ page: p }) => 
   await btn(p, '创建目标').click()
   await btn(p, '存钱试算').click()
   await btn(p, '补充试算依据').click()
+  await p.getByLabel('每月发薪日').fill('31')
   for (const [k, v] of Object.entries({
     cash: '2500',
     income: '8200',
@@ -90,6 +91,119 @@ test('创建目标并试算，原有存款保持不变', async ({ page: p }) => 
   await btn(p, '查看计划').click()
   await expect(p.getByRole('dialog')).toContainText('已采纳按期计划')
   await expect(p.getByRole('dialog')).toContainText('已存 ¥0')
+  await p.reload()
+  await btn(p, '查看存钱计划').first().click()
+  const plan = p.getByRole('dialog').locator('details').filter({ hasText: '已采纳按期计划' })
+  await expect(plan).toContainText('每月 31 日')
+  const skip = plan.getByRole('button', { name: /跳过本期/ }).first()
+  await skip.click()
+  await expect(plan).toContainText('已跳过')
+  const other = await browser.newPage()
+  try {
+    await other.goto('/b/personal/goals')
+    await login(other, user)
+    await btn(other, '查看存钱计划').first().click()
+    const dialog = other.getByRole('dialog')
+    await expect(dialog).toContainText('已采纳按期计划')
+    await expect(dialog).toContainText('每月 31 日')
+    await expect(dialog).toContainText('已存 ¥0')
+    await expect(dialog).toContainText('已跳过')
+    await dialog.getByRole('button', { name: /恢复本期/ }).click()
+    await expect(dialog).not.toContainText('已跳过')
+    await other.reload()
+    await btn(other, '查看存钱计划').first().click()
+    await expect(dialog).toContainText('已采纳按期计划')
+    await expect(dialog).not.toContainText('已跳过')
+  } finally {
+    await other.close()
+  }
+})
+
+test('CSV 同批支出和退款净额为 70，未支持类型不会记成支出', async ({ page: p }) => {
+  await p.goto('/')
+  await register(p)
+  await btn(p, '导入账单').click()
+  const date = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10) + 'T00:00:00+08:00'
+  await p.locator('input[type=file]').setInputFiles({
+    name: 'refund.csv',
+    mimeType: 'text/csv',
+    buffer: Buffer.from(
+      [
+        '事件号,发生时间,类型,金额元,账户,转入账户,分类,商户或用途,原事件号,状态',
+        `PAY,${date},支出,100.00,日常钱包,,餐饮,晚饭,,成功`,
+        `REF,${date},退款,30.00,日常钱包,,餐饮,退菜,PAY,成功`,
+        `REP,${date},还款,500.00,日常钱包,信用卡,,归还,,成功`,
+      ].join('\n'),
+    ),
+  })
+  await btn(p, /服务端预检/).click()
+  await btn(p, /提交入账/).click()
+  await expect(p.locator('.heroNumber')).toContainText('70.00')
+  await expect(p.getByText(/成功 2 条，跳过 1 条，失败 0 条/)).toBeVisible()
+  await p.reload()
+  await expect(p.locator('.heroNumber')).toContainText('70.00')
+  await btn(p, '导入账单').click()
+  await btn(p, /撤回最近/).click()
+  await btn(p, /确认撤回/).click()
+  await expect(p.locator('.heroNumber')).toContainText('0.00')
+})
+
+test('CSV 退款按选中行账户关联原单，不受取消勾选的首行影响', async ({ page: p }) => {
+  await p.goto('/')
+  await register(p)
+  const day = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10) + 'T00:00:00+08:00'
+  const upload = async (...rows: string[]) => {
+    await btn(p, '导入账单').click()
+    await p.locator('input[type=file]').setInputFiles({
+      name: 'accounts.csv',
+      mimeType: 'text/csv',
+      buffer: Buffer.from(
+        ['事件号,发生时间,类型,金额元,账户,转入账户,分类,商户或用途,原事件号,状态', ...rows].join('\n'),
+      ),
+    })
+  }
+  const submit = async (amount: string) => {
+    await btn(p, /服务端预检/).click()
+    await btn(p, /提交入账/).click()
+    await expect(p.locator('.heroNumber')).toContainText(amount)
+  }
+  await upload(`E,${day},支出,10.00,日常钱包,,餐饮,午餐,,成功`)
+  await submit('10.00')
+  await upload(`E,${day},支出,100.00,支付宝,,餐饮,晚餐,,成功`)
+  await submit('110.00')
+  await upload(
+    `X,${day},支出,50.00,日常钱包,,餐饮,不入账,,成功`,
+    `R,${day},退款,30.00,支付宝,,餐饮,晚餐退款,E,成功`,
+  )
+  await p.getByRole('checkbox', { name: /不入账/ }).uncheck()
+  await submit('80.00')
+  await p.reload()
+  await expect(p.locator('.heroNumber')).toContainText('80.00')
+})
+
+test('CSV 部分入账保留失败行与原因，不把失败退款计入净额', async ({ page: p }) => {
+  await p.goto('/')
+  await register(p)
+  await btn(p, '导入账单').click()
+  const day = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10) + 'T00:00:00+08:00'
+  await p.locator('input[type=file]').setInputFiles({
+    name: 'partial.csv',
+    mimeType: 'text/csv',
+    buffer: Buffer.from(
+      [
+        '事件号,发生时间,类型,金额元,账户,转入账户,分类,商户或用途,原事件号,状态',
+        `A,${day},支出,10.00,日常钱包,,餐饮,午饭,,成功`,
+        `B,${day},退款,11.00,日常钱包,,餐饮,多退,A,成功`,
+      ].join('\n'),
+    ),
+  })
+  await btn(p, /服务端预检/).click()
+  await btn(p, /提交入账/).click()
+  const result = p.getByRole('dialog').getByRole('alert')
+  await expect(result).toContainText('成功 1 条，跳过 0 条，失败 1 条')
+  await expect(result).toContainText(/第 2 行：.+/)
+  await p.reload()
+  await expect(p.locator('.heroNumber')).toContainText('10.00')
 })
 
 test('导入 CSV 预检、入账和撤回', async ({ page: p }) => {

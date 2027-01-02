@@ -7,6 +7,17 @@ const config: NextConfig = {
   output: process.env.ST_STANDALONE === '1' ? 'standalone' : undefined,
   devIndicators: false,
   experimental: { optimizePackageImports: ['@phosphor-icons/react'] },
+  async headers() {
+    return [
+      {
+        source: '/sw.js',
+        headers: [
+          { key: 'Cache-Control', value: 'no-cache, no-store, must-revalidate' },
+          { key: 'Content-Security-Policy', value: "default-src 'self'; script-src 'self'" },
+        ],
+      },
+    ]
+  },
   async rewrites() {
     return [
       { source: '/api/v1/:path*', destination: backend + '/api/v1/:path*' },

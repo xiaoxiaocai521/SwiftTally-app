@@ -541,6 +541,10 @@ func (s *Server) acceptInvite(w http.ResponseWriter, r *http.Request) {
 
 // ---- 审批 ----
 
+// 共同目标过期后无需依赖定时任务，列表、详情和目标页都使用同一截止时间。
+const approvalStatusSQL = `CASE WHEN ap.kind='goal' AND ap.status='pending' AND ap.expires_at<=now()
+	THEN 'expired' ELSE ap.status END`
+
 func (s *Server) listApprovals(w http.ResponseWriter, r *http.Request) {
 	sess, appErr := s.requireSession(r)
 	if appErr != nil {
@@ -559,11 +563,11 @@ func (s *Server) listApprovals(w http.ResponseWriter, r *http.Request) {
 	}
 	status := r.URL.Query().Get("status")
 	query := `SELECT id, kind, subject_id, subject_version, initiator_id, reviewer_id,
-	                 status, summary, expires_at, version
-	            FROM approvals WHERE book_id = ?`
+	                 ` + approvalStatusSQL + `, summary, expires_at, version
+	            FROM approvals ap WHERE book_id = ?`
 	args := []any{c.BookID}
 	if status != "" {
-		query += ` AND status = ?`
+		query += ` AND ` + approvalStatusSQL + ` = ?`
 		args = append(args, status)
 	}
 	query += ` ORDER BY created_at DESC, id DESC LIMIT ?`
@@ -621,9 +625,9 @@ func (s *Server) getApproval(w http.ResponseWriter, r *http.Request) {
 	var expiresAt time.Time
 	var payload string
 	err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-		`SELECT kind, subject_id, subject_version, initiator_id, reviewer_id, status,
+		`SELECT kind, subject_id, subject_version, initiator_id, reviewer_id, `+approvalStatusSQL+`,
 		        summary, expires_at, version, payload
-		   FROM approvals WHERE book_id = ? AND id = ?`),
+		   FROM approvals ap WHERE book_id = ? AND id = ?`),
 		c.BookID, approvalID).
 		Scan(&kind, &subjectID, &subjectVersion, &initiatorID, &reviewerID,
 			&st, &summary, &expiresAt, &version, &payload)
@@ -670,7 +674,7 @@ func (s *Server) decideApproval(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tx, txErr := s.DB.BeginLedgerTx(r.Context(), c.BookID, sess.UserID)
+	tx, txErr := s.DB.BeginEntryTx(r.Context(), c.BookID, sess.UserID)
 	if txErr != nil {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "开启事务失败"))
 		return
@@ -727,6 +731,32 @@ func (s *Server) decideApproval(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if kind == "goal" {
+		state := "archived"
+		if newStatus == "approved" {
+			state = "active"
+		}
+		q, err := tx.Exec(r.Context(), `UPDATE goals SET state=?,version=version+1
+			WHERE book_id=? AND id=? AND version=? AND created_by=? AND state='pending'
+			AND EXISTS(SELECT 1 FROM books WHERE id=? AND kind='pair' AND state='active')`,
+			state, c.BookID, subjectID, subjectVersion, initiatorID, c.BookID)
+		if err != nil {
+			writeError(w, r, unavailable())
+			return
+		}
+		if n, err := q.RowsAffected(); err != nil || n != 1 {
+			writeError(w, r, domain.NewError(domain.CodeStaleApproval, "目标已变化，不能确认旧提案"))
+			return
+		}
+		// 旧版单人承诺沿用原隐私选择，不因批准而被公开。
+		if _, err := tx.Exec(r.Context(), `UPDATE goal_members SET published=?, version=version+1
+			WHERE book_id=? AND goal_id=? AND pledge_percent IS NOT NULL`,
+			newStatus == "approved", c.BookID, subjectID); err != nil ||
+			tx.RecordChange(r.Context(), "goal", subjectID, newStatus) != nil {
+			writeError(w, r, unavailable())
+			return
+		}
+	}
 	if kind == "grant" {
 		state := "revoked"
 		if newStatus == "approved" {

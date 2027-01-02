@@ -1,5 +1,5 @@
 ﻿'use client'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import dynamic from 'next/dynamic'
 import {
   Bell,
@@ -31,7 +31,7 @@ import {
 } from '@phosphor-icons/react'
 import { type Scope, type Space } from '@/lib/data'
 import { MonthGrid } from './Calendar'
-import { fmt, monthOf, monthShift, shanghai, summary, type Plan } from '@/lib/ledger'
+import { fmt, monthOf, monthShift, shanghai, summary } from '@/lib/ledger'
 import * as api from '@/lib/api'
 import { loadBook, type LoadedBook } from '@/lib/remote'
 import { draftKey, PanelError, useApp, Workspace, type Page, type Panel, type NavOptions } from './context'
@@ -41,12 +41,16 @@ import { Home, Rail } from './Home'
 import { EntryEditor } from './Editor'
 import { Entries, Detail } from './Entries'
 import { Accounts, AccountEditor, Budget, BudgetEditor, RuleEditor, BillEditor, Insights } from './Reports'
-import { Goals, GoalEditor, GoalDetails, ReserveEditor, Planner } from './Goals'
+import { Goals, GoalEditor, GoalDetails, ReserveEditor, CoolingReserve, Planner } from './Goals'
 import { Assistant } from './Assistant'
 import { Templates, Settings, Inbox, PairEditor, Together, Settle, JoinPair } from './More'
 import { Importer } from './Csv'
 import { Login } from './Login'
 import { useSessionActivity } from './useSessionActivity'
+import { OfflineDrafts } from './OfflineDrafts'
+import { allowOfflineLogout } from '@/lib/offline'
+import { CatHome } from './CatHome'
+const Receipt = dynamic(() => import('./Receipt'), { loading: Loading })
 
 const pages = {
   home: Home,
@@ -63,6 +67,9 @@ const pages = {
   wishes: dynamic(() => import('./Wishes'), { loading: Loading }),
   salary: dynamic(() => import('./Salary'), { loading: Loading }),
   cooling: dynamic(() => import('./Cooling'), { loading: Loading }),
+  trips: dynamic(() => import('./Trips'), { loading: Loading }),
+  yearbook: dynamic(() => import('./Yearbook'), { loading: Loading }),
+  reviews: dynamic(() => import('./PurchaseReviews'), { loading: Loading }),
 }
 const labels: Record<Page, string> = {
   home: '首页',
@@ -79,12 +86,16 @@ const labels: Record<Page, string> = {
   wishes: '约会心愿池',
   salary: '薪资计算器',
   cooling: '消费冷静期',
+  trips: '旅行账本',
+  yearbook: '年度回顾',
+  reviews: '买后回访',
 }
 const plannerScope: Partial<Record<Page, Scope>> = {
   calendar: 'pair',
   wishes: 'pair',
   salary: 'personal',
   cooling: 'personal',
+  reviews: 'personal',
 }
 const nav: [Page, typeof House][] = [
   ['home', House],
@@ -97,7 +108,8 @@ const nav: [Page, typeof House][] = [
 function readRoute(bookKey: string) {
   const [, prefix, key, sub] = location.pathname.split('/')
   const p = prefix === 'b' ? sub : prefix
-  const page: Page = p && Object.hasOwn(pages, p) ? (p as Page) : 'home'
+  const page: Page =
+    p && Object.hasOwn(pages, p) && !(p === 'reviews' && key === 'pair') ? (p as Page) : 'home'
   return {
     page,
     scope:
@@ -186,7 +198,6 @@ function Account({ session, onLogout }: { session: api.Session; onLogout: () => 
   useSessionActivity(session)
   const [user, setUser] = useState(session.user)
   const [books, setBooks] = useState<Books>()
-  const [plans, setPlans] = useState<Record<string, Plan>>({})
   const [settings, setSettings] = useState<api.Settings>()
   const [decorations, setDecorations] = useState(true)
   const [key, setKey] = useState<Scope>('personal'),
@@ -222,12 +233,37 @@ function Account({ session, onLogout }: { session: api.Session; onLogout: () => 
   function open(p: Panel) {
     if (
       book?.archived &&
-      ['new', 'budget', 'rule', 'createGoal', 'settle', 'reserve', 'import'].includes(p.kind)
+      [
+        'new',
+        'budget',
+        'rule',
+        'createGoal',
+        'settle',
+        'reserve',
+        'import',
+        'receipt',
+        'coolReserve',
+      ].includes(p.kind)
     ) {
       notify('此账本已归档')
       return
     }
-    if (hidden && ['import', 'budget', 'settle', 'bill', 'new', 'reserve', 'forecast'].includes(p.kind)) {
+    if (
+      hidden &&
+      [
+        'import',
+        'budget',
+        'settle',
+        'bill',
+        'new',
+        'reserve',
+        'forecast',
+        'receipt',
+        'templates',
+        'coolReserve',
+        'createGoal',
+      ].includes(p.kind)
+    ) {
       notify('请先显示金额，再查看或修改原始数字')
       return
     }
@@ -370,6 +406,7 @@ function Account({ session, onLogout }: { session: api.Session; onLogout: () => 
 
   async function logout() {
     try {
+      if (!(await allowOfflineLogout(user.id, session.default_book_id))) return
       await api.auth.logout()
     } catch (err) {
       if (!api.isApiError(err) || err.status !== 401) {
@@ -443,7 +480,8 @@ function Account({ session, onLogout }: { session: api.Session; onLogout: () => 
     const t = setTimeout(() => setToast(undefined), 5500)
     return () => clearTimeout(t)
   }, [toast])
-  useEffect(() => {
+  // 弹窗关闭后，第一帧按 N 就应能开下一笔，不能继续使用上一个弹窗的状态。
+  useLayoutEffect(() => {
     function keys(e: KeyboardEvent) {
       if (
         !panel &&
@@ -465,12 +503,7 @@ function Account({ session, onLogout }: { session: api.Session; onLogout: () => 
   }, [panel, page, book, hidden])
 
   const monthly = useMemo(() => book && summary(book, month, today), [book, month, today])
-  const viewedBook = useMemo(
-    () => book && { ...book, goals: book.goals.map((g) => (plans[g.id] ? { ...g, plan: plans[g.id] } : g)) },
-    [book, plans],
-  )
-
-  if (!books || !current || !book || !settings || !monthly || !viewedBook) {
+  if (!books || !current || !book || !settings || !monthly) {
     if (!problem) return <Loading />
     return (
       <main className="start">
@@ -516,8 +549,10 @@ function Account({ session, onLogout }: { session: api.Session; onLogout: () => 
       report.remaining = limit - report.spent
     }
   }
-  const planning = plannerScope[page] === scope
-  const Current = plannerScope[page] === 'pair' && !book.shared ? Together : pages[page]
+  const bookFeature = page === 'trips' || page === 'yearbook'
+  const planning = plannerScope[page] === scope || bookFeature
+  const needsPair = plannerScope[page] === 'pair' || (bookFeature && key === 'pair')
+  const Current = needsPair && !book.shared ? Together : pages[page]
   const message = problem && (
     <button onClick={() => setProblem('')} className="error w-full" role="alert">
       {problem} ×
@@ -531,8 +566,7 @@ function Account({ session, onLogout }: { session: api.Session; onLogout: () => 
       value={{
         space,
         scope,
-        book: viewedBook,
-        savePlan: (id, plan) => setPlans((prev) => ({ ...prev, [id]: plan })),
+        book,
         today,
         now: clock,
         month,
@@ -572,6 +606,7 @@ function Account({ session, onLogout }: { session: api.Session; onLogout: () => 
         <Navigation />
         <main className="workspace">
           <Header />
+          <OfflineDrafts personalBookId={session.default_book_id} />
           {!panel && message}
           {book.archived && <p className="notice">已归档 · 此共同本仅供查看</p>}
           {loadingMonth &&
@@ -771,6 +806,10 @@ function PanelContent({ p }: { p: Panel }) {
   switch (p.kind) {
     case 'new':
       return <EntryEditor {...p} />
+    case 'receipt':
+      return <Receipt />
+    case 'catHome':
+      return <CatHome />
     case 'detail':
       return <Detail id={p.id} />
     case 'month':
@@ -825,7 +864,9 @@ function PanelContent({ p }: { p: Panel }) {
     case 'account':
       return <AccountEditor account={p.account} />
     case 'createGoal':
-      return <GoalEditor />
+      return <GoalEditor wish={p.wish} />
+    case 'coolReserve':
+      return <CoolingReserve item={p.item} />
     case 'goal':
       return <GoalDetails id={p.id} />
     case 'reserve':

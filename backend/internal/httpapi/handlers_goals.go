@@ -2,16 +2,40 @@ package httpapi
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
-	"github.com/2892862085/SwiftTally-app/backend/internal/service"
+	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/2892862085/SwiftTally-app/backend/internal/domain"
+	"github.com/2892862085/SwiftTally-app/backend/internal/service"
 	"github.com/2892862085/SwiftTally-app/backend/internal/store"
 )
 
-// ---- 目标 ----
+// 按事件类型决定方向。旧版的 release 已经是负数，不能再减一次负数。
+const goalReservedSQL = `COALESCE(SUM(CASE WHEN type IN ('release','move')
+    THEN -ABS(delta_minor) ELSE delta_minor END),0)`
+
+// 审批过期与拒绝一样只作归档展示，不允许从“重新开启”绕过审批。
+const goalStateSQL = `CASE WHEN g.state='pending' AND (ap.status='expired' OR
+    (ap.status='pending' AND ap.expires_at<=now())) THEN 'archived' ELSE g.state END`
+
+// 列表与详情从同一快照读取目标、审批及本人承诺。旧版私人承诺不返回比例或对方金额。
+const goalSelect = `SELECT g.id,g.name,g.mode,g.target_minor,g.cap_minor,g.deadline,g.priority,
+    ` + goalStateSQL + `,g.version,
+    (SELECT ` + goalReservedSQL + ` FROM goal_events WHERE book_id=g.book_id AND goal_id=g.id),
+    (SELECT COALESCE(SUM(a.amount_minor),0) FROM allocations a
+        JOIN entry_revisions rv ON rv.id=a.revision_id
+        JOIN entries e ON e.id=rv.entry_id AND e.book_id=rv.book_id
+        WHERE a.book_id=g.book_id AND a.goal_id=g.id AND e.status='posted'),
+    (SELECT COALESCE(SUM(pledge_minor),0) FROM goal_members
+        WHERE book_id=g.book_id AND goal_id=g.id AND published),
+    mine.pledge_percent,mine.pledge_minor,` + approvalStatusSQL + `
+    FROM goals g
+    LEFT JOIN goal_members mine ON mine.goal_id=g.id AND mine.book_id=g.book_id AND mine.member_id=?
+    LEFT JOIN approvals ap ON ap.book_id=g.book_id AND ap.kind='goal' AND ap.subject_id=g.id
+    WHERE g.book_id=?`
 
 func (s *Server) listGoals(w http.ResponseWriter, r *http.Request) {
 	sess, appErr := s.requireSession(r)
@@ -29,98 +53,74 @@ func (s *Server) listGoals(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, appErr)
 		return
 	}
-	query := `SELECT id FROM goals WHERE book_id = ?`
-	args := []any{c.BookID}
+	query := goalSelect
+	args := []any{c.MemberID, c.BookID}
 	if v := r.URL.Query().Get("state"); v != "" {
-		query += ` AND state = ?`
+		query += ` AND ` + goalStateSQL + ` = ?`
 		args = append(args, v)
 	}
-	query += ` ORDER BY priority DESC, created_at DESC, id LIMIT ?`
-	args = append(args, limit+1)
-
+	query += ` ORDER BY g.priority DESC, g.created_at DESC, g.id LIMIT ?`
+	args = append(args, limit)
 	rows, err := s.DB.QueryContext(r.Context(), s.DB.Rebind(query), args...)
 	if err != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "读取目标失败"))
+		writeError(w, r, unavailable())
 		return
 	}
 	defer rows.Close()
-	ids := []string{}
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			writeError(w, r, domain.NewError(domain.CodeTemporary, "读取目标失败"))
-			return
-		}
-		ids = append(ids, id)
-	}
 	items := []map[string]any{}
-	for _, id := range ids {
-		gv, appErr := s.loadGoalView(r, c, id)
-		if appErr != nil {
-			continue
+	for rows.Next() {
+		gv, issue := scanGoal(rows, c)
+		if issue != nil {
+			writeError(w, r, issue)
+			return
 		}
 		items = append(items, gv)
 	}
-	out := map[string]any{"items": items}
-	if len(ids) > limit {
-		out["items"] = items[:limit]
+	if rows.Err() != nil {
+		writeError(w, r, unavailable())
+		return
 	}
-	writeJSON(w, http.StatusOK, out)
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
-// loadGoalView 分别显示当前预留、专项净花费和剩余差额。
 func (s *Server) loadGoalView(r *http.Request, c service.Context, goalID string) (map[string]any, *domain.AppError) {
+	return scanGoal(s.DB.QueryRowContext(r.Context(), s.DB.Rebind(goalSelect+" AND g.id=?"),
+		c.MemberID, c.BookID, goalID), c)
+}
+
+func scanGoal(row interface{ Scan(...any) error }, c service.Context) (map[string]any, *domain.AppError) {
 	var id, name, mode, state string
-	var target, cap, priority, version int64
+	var target, cap, priority, version, reserved, spent, published int64
 	var deadline sql.NullTime
-	err := s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-		`SELECT id, name, mode, target_minor, cap_minor, deadline, priority, state, version
-		   FROM goals WHERE book_id = ? AND id = ?`), c.BookID, goalID).
-		Scan(&id, &name, &mode, &target, &cap, &deadline, &priority, &state, &version)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, domain.ErrNotVisible("目标不存在")
-		}
-		return nil, domain.NewError(domain.CodeTemporary, "读取目标失败")
+	var percent, myAmount sql.NullInt64
+	var status sql.NullString
+	err := row.Scan(&id, &name, &mode, &target, &cap, &deadline, &priority, &state, &version,
+		&reserved, &spent, &published, &percent, &myAmount, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, domain.ErrNotVisible("目标不存在")
 	}
-
-	// 当前预留：reserve − release
-	var reserved int64
-	_ = s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-		`SELECT COALESCE(SUM(CASE WHEN type IN ('reserve', 'declare') THEN delta_minor
-		                          WHEN type IN ('release', 'move') THEN -delta_minor
-		                          ELSE 0 END), 0)
-		   FROM goal_events WHERE book_id = ? AND goal_id = ?`),
-		c.BookID, goalID).Scan(&reserved)
-
-	// 专项净花费
-	var spent int64
-	_ = s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-		`SELECT COALESCE(SUM(a.amount_minor), 0) FROM allocations a
-		   JOIN entry_revisions rv ON rv.id = a.revision_id
-		   JOIN entries e ON e.id = rv.entry_id AND e.book_id = rv.book_id
-		  WHERE a.book_id = ? AND a.goal_id = ? AND e.status = 'posted'`),
-		c.BookID, goalID).Scan(&spent)
-
+	if err != nil {
+		return nil, unavailable()
+	}
 	m := map[string]any{
 		"id": id, "name": name, "mode": mode,
 		"target_minor": target, "cap_minor": cap,
 		"priority": priority, "state": state, "version": version,
-		"reserved_minor":  reserved,
-		"spent_minor":     spent,
-		"remaining_minor": target - reserved,
+		"reserved_minor": reserved, "spent_minor": spent, "remaining_minor": target - reserved,
 	}
 	if deadline.Valid {
 		m["deadline"] = store.FormatDate(deadline.Time)
 	}
-	// 共同视图隐去对方私有信息
 	if c.IsPair() {
-		var published int64
-		_ = s.DB.QueryRowContext(r.Context(), s.DB.Rebind(
-			`SELECT COALESCE(SUM(pledge_minor), 0) FROM goal_members
-			  WHERE book_id = ? AND goal_id = ? AND published = true`),
-			c.BookID, goalID).Scan(&published)
 		m["published_pledge_minor"] = published
+		if status.Valid {
+			m["pledge_status"] = status.String
+		}
+		if percent.Valid {
+			m["my_pledge_percent"] = percent.Int64
+			m["my_pledge_minor"] = myAmount.Int64
+			m["partner_pledge_minor"] = target - myAmount.Int64
+		}
 	}
 	return m, nil
 }
@@ -137,16 +137,19 @@ func (s *Server) createGoal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Name          string `json:"name"`
-		Mode          string `json:"mode"`
-		TargetMinor   int64  `json:"target_minor"`
-		CapMinor      int64  `json:"cap_minor,omitempty"`
-		Deadline      string `json:"deadline,omitempty"`
-		Priority      int    `json:"priority,omitempty"`
-		PledgeMinor   int64  `json:"pledge_minor,omitempty"`
-		PublishPledge bool   `json:"publish_pledge,omitempty"`
+		Name          string              `json:"name"`
+		Mode          string              `json:"mode"`
+		TargetMinor   int64               `json:"target_minor"`
+		CapMinor      int64               `json:"cap_minor,omitempty"`
+		Deadline      string              `json:"deadline,omitempty"`
+		Priority      int                 `json:"priority,omitempty"`
+		PledgeMinor   int64               `json:"pledge_minor,omitempty"`
+		PledgePercent *int64              `json:"pledge_percent,omitempty"`
+		PublishPledge bool                `json:"publish_pledge,omitempty"`
+		Wish          *service.PlannerRef `json:"wish,omitempty"`
 	}
-	if _, appErr := readBodyInto(r, &in); appErr != nil {
+	raw, appErr := readBodyInto(r, &in)
+	if appErr != nil {
 		writeError(w, r, appErr)
 		return
 	}
@@ -160,9 +163,19 @@ func (s *Server) createGoal(w http.ResponseWriter, r *http.Request) {
 			WithField("/mode", "ENUM", "mode 取值不合法"))
 		return
 	}
-	if in.TargetMinor < 0 || in.CapMinor < 0 {
-		writeError(w, r, domain.ErrValidation("金额不能为负").
-			WithField("/target_minor", "NEGATIVE", "金额须为非负"))
+	if in.Wish != nil && (!c.IsPair() || in.Mode != "saving" || in.PledgePercent == nil) {
+		writeError(w, r, invalid("共同心愿需要双方分别确认存钱承诺"))
+		return
+	}
+	if in.TargetMinor < 0 || in.CapMinor < 0 || in.PledgeMinor < 0 || in.PledgeMinor > in.TargetMinor ||
+		in.TargetMinor > domain.MaxSafeMinor || in.CapMinor > domain.MaxSafeMinor {
+		writeError(w, r, invalid("目标金额超出范围或个人承诺超过目标额"))
+		return
+	}
+	if p := in.PledgePercent; p != nil && (!c.IsPair() || in.Mode == "spending" || in.TargetMinor == 0 ||
+		*p < 0 || *p > 100 || in.PledgeMinor != 0 || in.PublishPledge) {
+		writeError(w, r, invalid("共同存钱目标须单独填写 0 至 100 的整数比例").
+			WithField("/pledge_percent", "INVALID", "请核对共同目标金额和出资比例"))
 		return
 	}
 	var deadline any
@@ -176,63 +189,100 @@ func (s *Server) createGoal(w http.ResponseWriter, r *http.Request) {
 		deadline = d
 	}
 
-	tx, txErr := s.DB.BeginLedgerTx(r.Context(), c.BookID, sess.UserID)
-	if txErr != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "开启事务失败"))
+	ctx := r.Context()
+	tx, scope := s.beginVersionedChange(w, r, sess, c, raw)
+	if tx == nil {
 		return
 	}
 	defer tx.Rollback()
 
 	goalID := store.NewID("goal")
-	// 共同承诺需另一方同意：共同本返回 202 Approval
 	state := "active"
-	if c.IsPair() && in.PledgeMinor > 0 {
+	var partnerID, reviewer string
+	if c.IsPair() && (in.PledgePercent != nil || in.PledgeMinor > 0) {
 		state = "pending"
+		// 只有恰好两名已激活成员时才能提出承诺，审核人永远由服务端指定。
+		err := tx.QueryRow(ctx, `SELECT min(id),min(user_id) FROM members
+			WHERE book_id=? AND state='active' AND id<>? HAVING count(*)=1`,
+			c.BookID, c.MemberID).Scan(&partnerID, &reviewer)
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, r, invalid("请先完成情侣配对，再发起共同目标承诺"))
+			return
+		}
+		if err != nil {
+			writeError(w, r, unavailable())
+			return
+		}
 	}
-	if _, err := tx.Exec(r.Context(),
+	if _, err := tx.Exec(ctx,
 		`INSERT INTO goals (id, book_id, name, mode, target_minor, cap_minor,
 		                    deadline, priority, state, version, created_at, created_by)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
 		goalID, c.BookID, in.Name, in.Mode, in.TargetMinor, in.CapMinor,
 		deadline, in.Priority, state, store.Now(), sess.UserID); err != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "创建目标失败"))
+		writeError(w, r, unavailable())
 		return
 	}
-	if in.PledgeMinor > 0 {
-		if _, err := tx.Exec(r.Context(),
-			`INSERT INTO goal_members (id, book_id, goal_id, member_id, pledge_minor,
-			                           published, version)
-			 VALUES (?, ?, ?, ?, ?, ?, 1)`,
-			store.NewID("gmb"), c.BookID, goalID, c.MemberID, in.PledgeMinor,
-			in.PublishPledge); err != nil {
-			writeError(w, r, domain.NewError(domain.CodeTemporary, "保存承诺失败"))
+	if in.Wish != nil {
+		if issue := linkPlannerGoal(ctx, tx, c, *in.Wish, goalID, "", in.Name, in.TargetMinor); issue != nil {
+			writeError(w, r, issue)
 			return
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "提交失败"))
-		return
+	summary := "请确认共同目标「" + in.Name + "」。"
+	if in.PledgePercent != nil {
+		p := *in.PledgePercent
+		amounts := domain.SplitEqual(in.TargetMinor, []int64{p, 100 - p}, 0)
+		// 两人都可查阅提案，但审批通过前不把这两笔计入已公开承诺汇总。
+		if _, err := tx.Exec(ctx, `INSERT INTO goal_members
+			(id,book_id,goal_id,member_id,pledge_minor,pledge_percent)
+			VALUES (?,?,?,?,?,?), (?,?,?,?,?,?)`,
+			store.NewID("gmb"), c.BookID, goalID, c.MemberID, amounts[0], p,
+			store.NewID("gmb"), c.BookID, goalID, partnerID, amounts[1], 100-p); err != nil {
+			writeError(w, r, unavailable())
+			return
+		}
+		summary = fmt.Sprintf("共同目标「%s」：发起人承诺 %d%%（¥%s），另一方承诺 %d%%（¥%s），请确认。",
+			in.Name, p, domain.MinorToYuanString(amounts[0]), 100-p, domain.MinorToYuanString(amounts[1]))
+	} else if in.PledgeMinor > 0 {
+		if _, err := tx.Exec(ctx, `INSERT INTO goal_members
+			(id,book_id,goal_id,member_id,pledge_minor,published) VALUES (?,?,?,?,?,?)`,
+			store.NewID("gmb"), c.BookID, goalID, c.MemberID, in.PledgeMinor, in.PublishPledge); err != nil {
+			writeError(w, r, unavailable())
+			return
+		}
 	}
-
+	status := http.StatusCreated
+	var response map[string]any
 	if state == "pending" {
-		writeJSON(w, http.StatusAccepted, map[string]any{
-			"id":              store.NewID("apr"),
-			"kind":            "goal",
-			"subject_id":      goalID,
-			"subject_version": 1,
-			"initiator_id":    sess.UserID,
-			"status":          "pending",
-			"summary":         "共同目标承诺需要对方确认。",
-			"version":         1,
-		})
+		status = http.StatusAccepted
+		id := store.NewID("apr")
+		expires := store.Now().Add(7 * 24 * time.Hour)
+		if _, err := tx.Exec(ctx, `INSERT INTO approvals
+			(id,book_id,kind,subject_id,subject_version,initiator_id,reviewer_id,summary,expires_at)
+			VALUES (?,?,'goal',?,1,?,?,?,?)`, id, c.BookID, goalID, sess.UserID, reviewer, summary, expires); err != nil {
+			writeError(w, r, unavailable())
+			return
+		}
+		response = map[string]any{
+			"id": id, "kind": "goal", "subject_id": goalID, "subject_version": 1,
+			"initiator_id": sess.UserID, "reviewer_id": reviewer, "status": "pending",
+			"summary": summary, "expires_at": store.FormatTime(expires), "version": 1,
+		}
+	} else {
+		response, appErr = scanGoal(tx.QueryRow(ctx, goalSelect+" AND g.id=?", c.MemberID, c.BookID, goalID), c)
+		if appErr != nil {
+			writeError(w, r, appErr)
+			return
+		}
+	}
+	data, err := json.Marshal(response)
+	if err != nil || tx.RecordChange(ctx, "goal", goalID, "create") != nil ||
+		tx.FinishIdempotency(ctx, scope, status, data, goalID) != nil || tx.Commit() != nil {
+		writeError(w, r, unavailable())
 		return
 	}
-	gv, appErr := s.loadGoalView(r, c, goalID)
-	if appErr != nil {
-		writeError(w, r, appErr)
-		return
-	}
-	writeJSON(w, http.StatusCreated, gv)
+	writeJSON(w, status, response)
 }
 
 func (s *Server) getGoal(w http.ResponseWriter, r *http.Request) {
@@ -289,7 +339,7 @@ func (s *Server) updateGoal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tx, txErr := s.DB.BeginLedgerTx(r.Context(), c.BookID, sess.UserID)
+	tx, txErr := s.DB.BeginEntryTx(r.Context(), c.BookID, sess.UserID)
 	if txErr != nil {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "开启事务失败"))
 		return
@@ -297,11 +347,14 @@ func (s *Server) updateGoal(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback()
 
 	goalID := PathParam(r, "goal_id")
-	var version int64
+	var version, target int64
 	var state string
+	var approval sql.NullString
 	if err := tx.QueryRow(r.Context(),
-		`SELECT version, state FROM goals WHERE book_id = ? AND id = ? FOR UPDATE`,
-		c.BookID, goalID).Scan(&version, &state); err != nil {
+		`SELECT g.version,g.state,g.target_minor,ap.status FROM goals g
+		 LEFT JOIN approvals ap ON ap.book_id=g.book_id AND ap.kind='goal' AND ap.subject_id=g.id
+		 WHERE g.book_id=? AND g.id=? FOR UPDATE OF g`,
+		c.BookID, goalID).Scan(&version, &state, &target, &approval); err != nil {
 		writeError(w, r, domain.ErrNotVisible("目标不存在"))
 		return
 	}
@@ -310,6 +363,14 @@ func (s *Server) updateGoal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if state == "pending" || (approval.Valid && approval.String != "approved") {
+		writeError(w, r, invalid("共同承诺未获批准，不可直接修改或重新开启"))
+		return
+	}
+	if approval.Valid && in.TargetMinor != nil && *in.TargetMinor != target {
+		writeError(w, r, invalid("请另建共同目标，不能单方面更改双方已确认的目标金额"))
+		return
+	}
 	if in.Name != nil {
 		if _, err := tx.Exec(r.Context(),
 			`UPDATE goals SET name = ? WHERE book_id = ? AND id = ?`,
@@ -362,7 +423,7 @@ func (s *Server) updateGoal(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.State != nil {
 		switch *in.State {
-		case "pending", "active", "paused", "reached", "using", "archived":
+		case "active", "paused", "reached", "using", "archived":
 		default:
 			writeError(w, r, domain.ErrValidation("state 取值不合法").
 				WithField("/state", "ENUM", "state 须为契约列出的取值"))
@@ -372,8 +433,7 @@ func (s *Server) updateGoal(w http.ResponseWriter, r *http.Request) {
 		if *in.State == "archived" {
 			var reserved int64
 			if err := tx.QueryRow(r.Context(),
-				`SELECT COALESCE(SUM(CASE WHEN type IN ('reserve', 'declare') THEN delta_minor
-				                          ELSE -delta_minor END), 0)
+				`SELECT `+goalReservedSQL+`
 				   FROM goal_events WHERE book_id = ? AND goal_id = ?`,
 				c.BookID, goalID).Scan(&reserved); err != nil {
 				writeError(w, r, domain.NewError(domain.CodeTemporary, "检查余额失败"))
@@ -398,7 +458,7 @@ func (s *Server) updateGoal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "更新版本失败"))
 		return
 	}
-	if err := tx.Commit(); err != nil {
+	if tx.RecordChange(r.Context(), "goal", goalID, "update") != nil || tx.Commit() != nil {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "提交失败"))
 		return
 	}
@@ -427,11 +487,23 @@ func (s *Server) listGoalEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	goalID := PathParam(r, "goal_id")
-	rows, err := s.DB.QueryContext(r.Context(), s.DB.Rebind(
-		`SELECT id, member_id, type, delta_minor, source_ref, account_id, created_at, created_by
-		   FROM goal_events WHERE book_id = ? AND goal_id = ?
-		  ORDER BY created_at DESC, id DESC LIMIT ?`),
-		c.BookID, goalID, limit+1)
+	digest := hashFilter("goal-events:" + goalID + ":" + c.MemberID)
+	query := `SELECT id, member_id, type, delta_minor, source_ref, account_id, created_at
+		  FROM goal_events WHERE book_id=? AND goal_id=?`
+	args := []any{c.BookID, goalID}
+	if cursor := r.URL.Query().Get("cursor"); cursor != "" {
+		last, issue := decodeCursor(cursor, c.BookID, digest)
+		if issue != nil {
+			writeError(w, r, issue)
+			return
+		}
+		// 直接使用数据库内的时间戳，避免时间格式化后丢失微秒精度。
+		query += ` AND (created_at,id) < (SELECT created_at,id FROM goal_events
+			WHERE book_id=? AND goal_id=? AND id=?)`
+		args = append(args, c.BookID, goalID, last)
+	}
+	query += " ORDER BY created_at DESC, id DESC LIMIT ?"
+	rows, err := s.DB.QueryContext(r.Context(), s.DB.Rebind(query), append(args, limit+1)...)
 	if err != nil {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "读取目标事件失败"))
 		return
@@ -440,11 +512,11 @@ func (s *Server) listGoalEvents(w http.ResponseWriter, r *http.Request) {
 	items := []map[string]any{}
 	for rows.Next() {
 		var id, evType string
-		var memberID, sourceRef, accountID, createdBy sql.NullString
+		var memberID, sourceRef, accountID sql.NullString
 		var delta int64
 		var createdAt time.Time
 		if err := rows.Scan(&id, &memberID, &evType, &delta, &sourceRef,
-			&accountID, &createdAt, &createdBy); err != nil {
+			&accountID, &createdAt); err != nil {
 			writeError(w, r, domain.NewError(domain.CodeTemporary, "读取目标事件失败"))
 			return
 		}
@@ -454,6 +526,7 @@ func (s *Server) listGoalEvents(w http.ResponseWriter, r *http.Request) {
 		}
 		if memberID.Valid {
 			m["member_id"] = memberID.String
+			m["is_mine"] = memberID.String == c.MemberID
 		}
 		// 共同视图隐去私账账户、真实转账和私人来源引用
 		if !c.IsPair() {
@@ -466,9 +539,14 @@ func (s *Server) listGoalEvents(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, m)
 	}
+	if rows.Err() != nil {
+		writeError(w, r, unavailable())
+		return
+	}
 	out := map[string]any{"items": items}
 	if len(items) > limit {
 		out["items"] = items[:limit]
+		out["next_cursor"] = encodeCursor(c.BookID, digest, items[limit-1]["id"].(string))
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -494,18 +572,25 @@ func (s *Server) recordGoalEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Type                 string `json:"type"`
-		AmountMinor          int64  `json:"amount_minor"`
-		OccurredAt           string `json:"occurred_at"`
-		AccountID            string `json:"account_id,omitempty"`
-		TransferID           string `json:"transfer_id,omitempty"`
-		TargetGoalID         string `json:"target_goal_id,omitempty"`
-		TargetVersion        int64  `json:"target_version,omitempty"`
-		PrivateReservationID string `json:"private_reservation_id,omitempty"`
-		RefundID             string `json:"refund_id,omitempty"`
+		Type                 string              `json:"type"`
+		AmountMinor          int64               `json:"amount_minor"`
+		OccurredAt           string              `json:"occurred_at"`
+		AccountID            string              `json:"account_id,omitempty"`
+		TransferID           string              `json:"transfer_id,omitempty"`
+		TargetGoalID         string              `json:"target_goal_id,omitempty"`
+		TargetVersion        int64               `json:"target_version,omitempty"`
+		PrivateReservationID string              `json:"private_reservation_id,omitempty"`
+		RefundID             string              `json:"refund_id,omitempty"`
+		Cooling              *service.PlannerRef `json:"cooling,omitempty"`
+		ExpectedFree         *int64              `json:"expected_free_minor,omitempty"`
 	}
-	if _, appErr := readBodyInto(r, &in); appErr != nil {
+	raw, appErr := readBodyInto(r, &in)
+	if appErr != nil {
 		writeError(w, r, appErr)
+		return
+	}
+	if in.Cooling != nil && (c.IsPair() || in.Type != "reserve" || in.AccountID == "" || in.TransferID != "" || in.ExpectedFree == nil) {
+		writeError(w, r, invalid("请核对个人资金账户和自由余额"))
 		return
 	}
 	switch in.Type {
@@ -533,19 +618,18 @@ func (s *Server) recordGoalEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tx, txErr := s.DB.BeginLedgerTx(r.Context(), c.BookID, sess.UserID)
-	if txErr != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "开启事务失败"))
+	tx, scope := s.beginVersionedChange(w, r, sess, c, raw)
+	if tx == nil {
 		return
 	}
 	defer tx.Rollback()
 
 	goalID := PathParam(r, "goal_id")
-	var version int64
-	var state string
+	var version, target int64
+	var state, mode string
 	if err := tx.QueryRow(r.Context(),
-		`SELECT version, state FROM goals WHERE book_id = ? AND id = ? FOR UPDATE`,
-		c.BookID, goalID).Scan(&version, &state); err != nil {
+		`SELECT version,state,mode,target_minor FROM goals WHERE book_id = ? AND id = ? FOR UPDATE`,
+		c.BookID, goalID).Scan(&version, &state, &mode, &target); err != nil {
 		writeError(w, r, domain.ErrNotVisible("目标不存在"))
 		return
 	}
@@ -553,35 +637,65 @@ func (s *Server) recordGoalEvent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, domain.ErrVersionConflict("目标已被更新，请核对后重试", version))
 		return
 	}
-	// 已达成或归档目标不再分配
-	if state == "archived" || state == "reached" {
-		writeError(w, r, domain.ErrValidation("目标已达成或归档，不再接受预留").
+	if state == "pending" || state == "archived" || state == "reached" {
+		writeError(w, r, domain.ErrValidation("目标尚未获批、已达成或已归档").
 			WithField("", "STATE", "目标状态不可预留"))
 		return
 	}
+	if c.IsPair() {
+		if in.Type != "declare" && in.Type != "release" {
+			writeError(w, r, invalid("共同目标只能声明或取回本人贡献"))
+			return
+		}
+		if in.AccountID != "" || in.TransferID != "" {
+			writeError(w, r, invalid("共同目标不接受个人账户或转账引用"))
+			return
+		}
+	} else if in.Type == "declare" {
+		writeError(w, r, invalid("个人目标请从已有账户预留，不能直接声明贡献"))
+		return
+	}
+	if in.Type == "release" {
+		var mine int64
+		// 共同本按本人声明核对，个人本还要按预留来源分开，不能跨账户取回。
+		if err := tx.QueryRow(r.Context(), `SELECT `+goalReservedSQL+` FROM goal_events
+			WHERE book_id=? AND goal_id=? AND member_id=? AND COALESCE(account_id,'')=?`,
+			c.BookID, goalID, c.MemberID, in.AccountID).Scan(&mine); err != nil {
+			writeError(w, r, unavailable())
+			return
+		}
+		if mine < in.AmountMinor {
+			writeError(w, r, invalid("取回金额超过本人在此目标的可用预留"))
+			return
+		}
+	}
 
 	// 预留：校验账户自由余额（验收 T10）
+	if in.Cooling != nil {
+		var saved int64
+		if err := tx.QueryRow(r.Context(), `SELECT `+goalReservedSQL+` FROM goal_events WHERE book_id=? AND goal_id=?`, c.BookID, goalID).Scan(&saved); err != nil {
+			writeError(w, r, unavailable())
+			return
+		}
+		if state != "active" || mode == "spending" || target-saved < in.AmountMinor {
+			writeError(w, r, invalid("请选进行中的存钱目标，金额不可超过还差的部分"))
+			return
+		}
+	}
 	if in.Type == "reserve" && in.AccountID != "" {
-		var class string
-		var baseline sql.NullInt64
+		var balance sql.NullInt64
 		if err := tx.QueryRow(r.Context(),
-			`SELECT class, baseline_minor FROM accounts
-			  WHERE book_id = ? AND id = ? FOR UPDATE`, c.BookID, in.AccountID).
-			Scan(&class, &baseline); err != nil {
+			`SELECT a.baseline_minor + COALESCE(t.delta_minor,0) FROM accounts a
+			  LEFT JOIN account_totals t ON t.book_id=a.book_id AND t.account_id=a.id
+			  WHERE a.book_id=? AND a.id=? AND a.class='ordinary' AND a.archived_at IS NULL
+			  FOR UPDATE OF a`, c.BookID, in.AccountID).Scan(&balance); err != nil {
 			writeError(w, r, domain.ErrNotVisible("账户不存在"))
 			return
 		}
-		var moves int64
-		if err := tx.QueryRow(r.Context(),
-			`SELECT COALESCE(SUM(m.delta_minor), 0) FROM movements m
-			   JOIN entry_revisions rv ON rv.id = m.revision_id
-			   JOIN entries e ON e.id = rv.entry_id AND e.book_id = rv.book_id
-			  WHERE m.book_id = ? AND m.account_id = ? AND e.status <> 'voided'`,
-			c.BookID, in.AccountID).Scan(&moves); err != nil {
-			writeError(w, r, domain.NewError(domain.CodeTemporary, "计算余额失败"))
+		if !balance.Valid {
+			writeError(w, r, invalid("请先补录账户余额"))
 			return
 		}
-		balance := baseline.Int64 + moves
 		var reserved int64
 		if err := tx.QueryRow(r.Context(),
 			`SELECT COALESCE(SUM(reserved_minor), 0) FROM reservations
@@ -590,7 +704,11 @@ func (s *Server) recordGoalEvent(w http.ResponseWriter, r *http.Request) {
 			writeError(w, r, domain.NewError(domain.CodeTemporary, "计算预留失败"))
 			return
 		}
-		free := balance - reserved
+		free := balance.Int64 - reserved
+		if in.ExpectedFree != nil && *in.ExpectedFree != free {
+			writeError(w, r, domain.ErrVersionConflict("账户自由余额有变化，请刷新后重新核对", version))
+			return
+		}
 		if in.AmountMinor > free {
 			writeError(w, r, domain.NewError(domain.CodeReserveShort,
 				"账户自由余额不足").
@@ -628,13 +746,13 @@ func (s *Server) recordGoalEvent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "记录目标事件失败"))
 		return
 	}
-	if in.Type == "reserve" && in.AccountID != "" {
+	if !c.IsPair() && (in.Type == "reserve" || in.Type == "release") && in.AccountID != "" {
 		if _, err := tx.Exec(r.Context(),
 			`INSERT INTO reservations (id, book_id, owner_id, account_id, goal_id,
 			                           reserved_minor, event_id, created_at)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 			store.NewID("rsv"), c.BookID, sess.UserID, in.AccountID, goalID,
-			in.AmountMinor, eventID, store.Now()); err != nil {
+			delta, eventID, store.Now()); err != nil {
 			writeError(w, r, domain.NewError(domain.CodeTemporary, "写预留明细失败"))
 			return
 		}
@@ -661,15 +779,24 @@ func (s *Server) recordGoalEvent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "写审计失败"))
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		writeError(w, r, domain.NewError(domain.CodeTemporary, "提交失败"))
-		return
+	if in.Cooling != nil {
+		if issue := linkPlannerGoal(r.Context(), tx, c, *in.Cooling, goalID, eventID, "", in.AmountMinor); issue != nil {
+			writeError(w, r, issue)
+			return
+		}
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{
+	response := map[string]any{
 		"id": eventID, "goal_id": goalID, "member_id": c.MemberID,
 		"type": in.Type, "delta_minor": delta,
 		"created_at": store.FormatTime(store.Now()),
-	})
+	}
+	data, err := json.Marshal(response)
+	if err != nil || tx.RecordChange(r.Context(), "goal", goalID, "event") != nil ||
+		tx.FinishIdempotency(r.Context(), scope, http.StatusCreated, data, eventID) != nil || tx.Commit() != nil {
+		writeError(w, r, domain.NewError(domain.CodeTemporary, "提交失败"))
+		return
+	}
+	writeJSON(w, http.StatusCreated, response)
 }
 
 func (s *Server) listAllocations(w http.ResponseWriter, r *http.Request) {
@@ -771,9 +898,10 @@ func (s *Server) allocateEntry(w http.ResponseWriter, r *http.Request) {
 
 	goalID := PathParam(r, "goal_id")
 	var version int64
+	var goalState string
 	if err := tx.QueryRow(r.Context(),
-		`SELECT version FROM goals WHERE book_id = ? AND id = ? FOR UPDATE`,
-		c.BookID, goalID).Scan(&version); err != nil {
+		`SELECT version,state FROM goals WHERE book_id = ? AND id = ? FOR UPDATE`,
+		c.BookID, goalID).Scan(&version, &goalState); err != nil {
 		writeError(w, r, domain.ErrNotVisible("目标不存在"))
 		return
 	}
@@ -782,6 +910,10 @@ func (s *Server) allocateEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if goalState == "pending" || goalState == "archived" {
+		writeError(w, r, invalid("待确认或归档目标不可分配流水"))
+		return
+	}
 	// 读流水净额与当前版本
 	var revID string
 	var amount int64
@@ -821,8 +953,7 @@ func (s *Server) allocateEntry(w http.ResponseWriter, r *http.Request) {
 	// 只释放本人确认的预留
 	var reserved int64
 	if err := tx.QueryRow(r.Context(),
-		`SELECT COALESCE(SUM(CASE WHEN type IN ('reserve', 'declare') THEN delta_minor
-		                          ELSE -delta_minor END), 0)
+		`SELECT `+goalReservedSQL+`
 		   FROM goal_events WHERE book_id = ? AND goal_id = ?`,
 		c.BookID, goalID).Scan(&reserved); err != nil {
 		writeError(w, r, domain.NewError(domain.CodeTemporary, "计算预留失败"))

@@ -393,7 +393,7 @@ export type Occurrence = {
   state: 'pending' | 'partial' | 'matched' | 'skipped' | 'overdue'
   version: number
 }
-/** 后端现状：mode 取 saving / spending / combo（契约写 save / spend / combined），无 start_on。 */
+/** 目标金额与承诺均以分为单位，出资比例为整数百分比。 */
 export type GoalMode = 'saving' | 'spending' | 'combo'
 export type GoalState = 'pending' | 'active' | 'paused' | 'reached' | 'using' | 'archived'
 export type Goal = {
@@ -408,6 +408,10 @@ export type Goal = {
   reserved_minor: number | string
   spent_minor: number | string
   remaining_minor?: number | string
+  my_pledge_percent?: number
+  my_pledge_minor?: number
+  partner_pledge_minor?: number
+  pledge_status?: 'pending' | 'approved' | 'rejected' | 'expired'
   version: number
 }
 export type GoalInput = {
@@ -419,11 +423,23 @@ export type GoalInput = {
   priority?: number
   pledge_minor?: number
   publish_pledge?: boolean
+  pledge_percent?: number
+  wish?: { id: string; version: number }
 }
+export type SavingsPlanInput = {
+  mode: number
+  payday: number
+  dates: string[]
+  amounts_minor: number[]
+  saved_minor: number
+  skipped: string[]
+}
+type SavingsPlanRef = { goal_id: string; version: number }
 export type GoalEvent = {
   id: string
   goal_id?: string
   member_id?: string
+  is_mine?: boolean
   type: 'reserve' | 'release' | 'move' | 'declare'
   delta_minor?: number
   amount_minor?: number
@@ -547,6 +563,34 @@ export const auth = {
 
 const book = (id: string) => '/books/' + id
 
+export type ReviewRating = 'worth' | 'neutral' | 'regret' | 'skip'
+export type PurchaseReview = {
+  id: string
+  entry_version: number
+  occurred_at: string
+  merchant: string
+  category: string
+  net_minor: number
+  rating: ReviewRating | null
+  version: number | null
+  updated_at: string | null
+}
+export type ReviewList = {
+  pending: PurchaseReview[]
+  history: PurchaseReview[]
+  categories: { category: string; worth: number; neutral: number; regret: number }[]
+}
+export const purchaseReviews = {
+  list: (id: string, signal?: AbortSignal) =>
+    get<ReviewList>(book(id) + '/purchase-reviews', undefined, signal),
+  save: (id: string, row: PurchaseReview, rating: ReviewRating, key: string) =>
+    put<{ version: number }>(
+      book(id) + '/purchase-reviews/' + row.id,
+      { rating, entry_version: row.entry_version, net_minor: row.net_minor },
+      { version: row.version ?? 0, key },
+    ),
+}
+
 export const books = {
   list: (query?: { limit?: number; cursor?: string }) => get<Page<Book>>('/books', query),
   /** 后端现状：须带 currency 与 timezone。 */
@@ -663,6 +707,8 @@ export const entries = {
       kind?: string
       account_id?: string
       category_id?: string
+      category_name?: string
+      sort?: 'time_desc' | 'amount_desc'
       q?: string
       tag?: string
       min_minor?: number
@@ -795,9 +841,14 @@ export const planning = {
 // ---- 目标与贡献 ----
 
 export const goals = {
+  listPlans: (id: string, signal?: AbortSignal) =>
+    get<{ items: (SavingsPlanRef & SavingsPlanInput)[] }>(book(id) + '/savings-plans', undefined, signal),
+  savePlan: (id: string, goalId: string, body: SavingsPlanInput, version: number, key: string) =>
+    put<SavingsPlanRef>(book(id) + '/goals/' + goalId + '/savings-plan', body, { version, key }),
   list: (id: string, query?: { state?: string; limit?: number; cursor?: string }) =>
     get<Page<Goal>>(book(id) + '/goals', query),
-  create: (id: string, body: GoalInput) => post<Goal | Approval>(book(id) + '/goals', body),
+  create: (id: string, body: GoalInput, key?: string) =>
+    post<Goal | Approval>(book(id) + '/goals', body, { key }),
   get: (id: string, goalId: string) => get<Goal>(book(id) + '/goals/' + goalId),
   update: (
     id: string,
@@ -812,7 +863,8 @@ export const goals = {
     },
     version: number,
   ) => put<Goal | Approval>(book(id) + '/goals/' + goalId, body, { version }),
-  listEvents: (id: string, goalId: string) => get<Page<GoalEvent>>(book(id) + '/goals/' + goalId + '/events'),
+  listEvents: (id: string, goalId: string, cursor?: string) =>
+    get<Page<GoalEvent>>(book(id) + '/goals/' + goalId + '/events', { limit: 100, cursor }),
   recordEvent: (
     id: string,
     goalId: string,
@@ -824,9 +876,12 @@ export const goals = {
       transfer_id?: string
       target_goal_id?: string
       target_version?: number
+      cooling?: { id: string; version: number }
+      expected_free_minor?: number
     },
     version: number,
-  ) => post<GoalEvent>(book(id) + '/goals/' + goalId + '/events', body, { version }),
+    key?: string,
+  ) => post<GoalEvent>(book(id) + '/goals/' + goalId + '/events', body, { version, key }),
   listAllocations: (id: string, goalId: string) =>
     get<Page<Allocation>>(book(id) + '/goals/' + goalId + '/allocations'),
   /** 后端现状：只收 entry_id 与 amount_minor（契约还要 entry_version、use_reserved_minor）。 */
@@ -969,7 +1024,7 @@ export const drafts = {
 export type ImportRow = {
   row_no: number
   occurred_at?: string
-  kind?: 'expense' | 'income' | 'transfer'
+  kind?: 'expense' | 'income' | 'transfer' | 'refund'
   amount_minor?: number
   account_name?: string
   to_account_name?: string
@@ -1001,7 +1056,7 @@ export type ImportBatch = {
 }
 
 export const imports = {
-  preview: (id: string, body: { source: string; source_account_id: string; rows: ImportRow[] }) =>
+  preview: (id: string, body: { source: string; source_account_id?: string; rows: ImportRow[] }) =>
     post<ImportBatch>(book(id) + '/imports/preview', body),
   get: (id: string, batchId: string) => get<ImportBatch>(book(id) + '/imports/' + batchId),
   /** action: keep 入账 / skip 忽略 / merge 归并到已有流水 */

@@ -1,0 +1,207 @@
+/* The existing mascot is the entrance. Keep large amounts and totals readable, even at 320px. */
+.hero > button.mascot {
+  pointer-events: auto;
+  border-radius: 46%;
+}
+.hero > button.mascot > svg {
+  pointer-events: none;
+}
+.hero > button.mascot::after {
+  content: '小屋';
+  position: absolute;
+  z-index: 1;
+  right: -8px;
+  bottom: 0;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: #ffe9bb;
+  color: #633e29;
+  font-size: 0.75rem;
+  font-weight: 650;
+}
+.hero > button.mascot:is(:hover, :focus-visible) {
+  background: #ffffff14;
+}
+.hero > .heroNumber.large ~ button.mascot {
+  display: block;
+  min-width: 0;
+  top: 6px;
+  right: 18px;
+  width: 48px;
+}
+@container (width < 24rem) {
+  .hero > button.mascot {
+    display: block;
+    min-width: 0;
+    top: 6px;
+    right: 18px;
+    width: 48px;
+  }
+}
+.cat-room {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.cat-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+.cat-heading h3 {
+  font-size: 1.26rem;
+  line-height: 1.25;
+  margin-bottom: 2px;
+}
+.cat-heading .soft {
+  flex: none;
+  padding-inline: 12px;
+  min-height: 44px;
+  gap: 6px;
+  font-size: 0.91rem;
+}
+.cat-scene {
+  display: block;
+  position: relative;
+  overflow: hidden;
+  border-radius: 20px;
+  width: 100%;
+  touch-action: manipulation;
+}
+.cat-art {
+  display: block;
+  width: 100%;
+}
+.cat-scene span {
+  position: absolute;
+  bottom: 8px;
+  right: 8px;
+  background: #fffaf0f0;
+  border: 1px solid #c9987240;
+  color: #6e432e;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+  font-size: 0.8rem;
+  padding: 4px 9px;
+  border-radius: 99px;
+}
+.cat-reply {
+  font-size: 0.95rem;
+  font-weight: 560;
+  text-align: center;
+  color: var(--brand);
+  line-height: 1.55;
+}
+.cat-reward {
+  display: flex;
+  gap: 12px;
+  align-items: start;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.cat-reward svg {
+  color: var(--brand);
+}
+.cat-reply + .cat-reward svg {
+  color: #ae612d;
+}
+.cat-reward small {
+  display: block;
+  margin-top: 3px;
+}
+.cat-dress,
+.cat-form {
+  min-width: 0;
+  display: grid;
+  gap: 10px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.cat-dress label {
+  display: grid;
+  gap: 5px;
+  color: var(--ink);
+}
+.cat-options {
+  display: grid;
+  grid-template-columns: 2.25rem repeat(3, minmax(0, 1fr));
+  align-items: center;
+  gap: 6px;
+  font-size: 0.91rem;
+}
+.cat-options button {
+  display: inline-flex;
+  gap: 3px;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.cat-options button[aria-pressed='true'] {
+  background: var(--pale);
+  color: var(--brand);
+  border-color: var(--brand);
+  font-weight: 620;
+}
+.cat-actions {
+  display: grid;
+  grid-template-columns: 1fr 2fr;
+  gap: 10px;
+}
+@media (max-width: 374px) {
+  .cat-options {
+    font-size: 0.85rem;
+    gap: 4px;
+  }
+  .cat-heading .soft {
+    padding-inline: 8px;
+    font-size: 0.85rem;
+  }
+  .cat-heading small {
+    font-size: 0.79rem;
+  }
+  .cat-scene span {
+    font-size: 0.75rem;
+    padding: 3px 6px;
+    right: 4px;
+    bottom: 5px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .cat-heart,
+  .cat-nuzzle {
+    transform-box: fill-box;
+    transform-origin: center bottom;
+  }
+  .cat-heart {
+    animation: cat-bloom 0.45s ease-out;
+  }
+  .cat-nuzzle {
+    animation: cat-nuzzle 0.54s ease-in-out;
+  }
+  @keyframes cat-bloom {
+    0% {
+      transform: translateY(8px) scale(0.2);
+      opacity: 0.2;
+    }
+    75% {
+      transform: translateY(-2px) scale(1.1);
+    }
+  }
+  @keyframes cat-nuzzle {
+    38% {
+      transform: translateY(-4px) rotate(-9deg);
+    }
+    70% {
+      transform: rotate(4deg);
+    }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cat-room button:active:not(:disabled),
+  .hero > button.mascot:active {
+    transform: none;
+  }
+}

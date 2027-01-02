@@ -10,7 +10,46 @@ permissions:
   packages: write
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - '127.0.0.1:5432:5432'
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+      redis:
+        image: redis:7-alpine
+        ports:
+          - '127.0.0.1:6379:6379'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - name: Run Go unit and isolated database tests
+        env:
+          ST_TEST_DB_DSN: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
+          ST_REDIS_ADDR: 127.0.0.1:6379
+        run: go -C backend test -count=1 -v ./...
   publish:
+    needs: verify
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

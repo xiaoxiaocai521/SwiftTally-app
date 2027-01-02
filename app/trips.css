@@ -1,0 +1,195 @@
+.trips {
+  container-type: inline-size;
+}
+.trip-heading,
+.trip-choice,
+.trip-budget {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.trip-heading h1 {
+  flex: 1;
+}
+.trip-heading .soft {
+  padding-inline: 12px;
+}
+.trips .between,
+.trip-budget {
+  flex-wrap: wrap;
+}
+.trips .card,
+.trip-form {
+  gap: 14px;
+}
+.trip-ticket {
+  background: linear-gradient(117deg, #e1f3e9, #f1f7ec 62%, #fdf4da);
+  border-color: #cbded1;
+  color: #143d33;
+}
+.trip-ticket h2 {
+  font-size: 1.45rem;
+}
+.trip-ticket .between > div {
+  min-width: 0;
+  flex: 1;
+}
+.trip-ticket .icon {
+  flex: none;
+  background: #ffffffa6;
+}
+.trip-net {
+  display: block;
+  color: var(--brand);
+  font-size: clamp(1.65rem, 7cqi, 2.25rem);
+  margin: 1px 0 8px;
+  line-height: 1.28;
+}
+.trip-ticket .bar {
+  background: #fff;
+}
+.trip-budget {
+  margin-top: 8px;
+  font-size: 0.9rem;
+}
+.trip-costs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  border-block: 1px dashed #a4c4b2;
+  padding-block: 14px;
+  font-size: 0.88rem;
+}
+.trip-costs > span {
+  flex: 1 1 5.75rem;
+  min-width: 0;
+}
+.trip-costs b,
+.trip-line small,
+.trip-choice small {
+  display: block;
+}
+.trip-costs b {
+  font-size: 1rem;
+}
+.trip-empty svg,
+.trip-route svg {
+  color: var(--brand);
+}
+.trip-empty {
+  background: linear-gradient(128deg, #fff, #e6f3ec);
+}
+.trip-empty p {
+  max-width: 34em;
+  color: var(--muted);
+}
+.trip-splits {
+  display: grid;
+  grid-template-columns: max-content repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.trip-splits b {
+  text-align: left;
+}
+.trip-line {
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.trip-line .between {
+  margin-bottom: 3px;
+}
+.trip-line .link {
+  margin-left: auto;
+}
+.trip-line + .trip-line {
+  margin-top: -10px;
+}
+.trip-route li {
+  display: flex;
+  align-items: start;
+  position: relative;
+  gap: 12px;
+}
+.trip-route li:not(:last-child) {
+  padding-bottom: 16px;
+}
+.trip-route li:not(:last-child)::before {
+  content: '';
+  position: absolute;
+  top: 24px;
+  bottom: 4px;
+  left: 10px;
+  border-left: 1px dashed #99baa9;
+}
+.trip-gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 108px), 1fr));
+  gap: 10px;
+}
+.trip-gallery button {
+  overflow: hidden;
+  border-radius: 15px;
+  aspect-ratio: 4 / 3;
+  max-height: 210px;
+}
+.trip-gallery img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.trip-preview {
+  width: 100%;
+  max-height: 48dvh;
+  object-fit: contain;
+  border-radius: 14px;
+}
+.trip-dates {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr));
+  gap: 12px;
+}
+.trip-form :is(fieldset, label, .between, .between > div) {
+  min-width: 0;
+}
+.trip-stop {
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 8px 12px 12px;
+}
+.trip-stop legend {
+  font-weight: 600;
+  color: var(--brand);
+  padding-inline: 6px;
+}
+.trip-stop > input {
+  margin-top: 8px;
+}
+.trip-stop button,
+.trip-choice button {
+  flex-shrink: 0;
+}
+.trip-choice + .trip-choice {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+@container (width < 23rem) {
+  .trips .card {
+    padding: 16px;
+  }
+  .trip-heading {
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .trip-heading h1 {
+    font-size: 1.35rem;
+  }
+  .trip-heading .soft {
+    padding-inline: 10px;
+  }
+  .trip-splits {
+    font-size: 0.92rem;
+    gap: 8px;
+  }
+}

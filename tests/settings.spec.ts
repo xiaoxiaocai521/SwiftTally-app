@@ -73,21 +73,30 @@ test('手输分类可复用，作废末笔流水后从选择器移除', async ({
   await expect(button(p, '宠物美容')).toHaveCount(0)
 })
 
-test('只读 MCP 安装文件仅可下载一次，未授权调用和撤销后访问被拒绝', async ({ page: p }) => {
+test('只读 MCP 安装时显示密钥，5 分钟内可多次下载，撤销后拒绝下载和调用', async ({ page: p }) => {
+  await p.setViewportSize({ width: 390, height: 844 })
   await p.goto('/settings')
   await register(p)
   await button(p, 'MCP 连接').click()
   await button(p, '只读').click()
   await expect(p.getByLabel('创建记账草稿')).toBeDisabled()
   await button(p, '创建密钥并生成安装提示').click()
+  const key = p.getByLabel('连接密钥', { exact: true })
+  await expect(key).toBeVisible()
+  const token = await key.inputValue()
+  expect(/^st_[A-Z2-7]{40,}$/.test(token)).toBeTruthy()
   const prompt = await p.getByLabel('安装提示词').inputValue()
   expect(prompt.includes('st_')).toBeFalsy()
+  expect(prompt.includes('5 分钟内可多次下载')).toBeTruthy()
   const url = prompt.match(/https?:\/\/[^\s（]+\.md/)![0]
+  const link = p.getByRole('link', { name: '下载安装文件' })
+  expect((await link.getAttribute('href')) === url).toBeTruthy()
   const doc = await p.request.get(url)
   expect(doc.status()).toBe(200)
-  expect((await p.request.get(url)).status()).toBe(404)
-  const token = (await doc.text()).match(/st_[A-Z2-7]{40,}/)?.[0]
-  expect(!!token).toBeTruthy()
+  expect((await doc.text()).includes(token)).toBeTruthy()
+  const retry = await p.request.get(url)
+  expect(retry.status()).toBe(200)
+  expect((await retry.body()).equals(await doc.body())).toBeTruthy()
   async function rpc(method: string, params = {}) {
     return p.request.post('/mcp', {
       headers: { Authorization: 'Bearer ' + token },
@@ -103,6 +112,9 @@ test('只读 MCP 安装文件仅可下载一次，未授权调用和撤销后访
   ).toBeTruthy()
   await button(p, '撤销').click()
   await expect(p.getByText(/已撤销/)).toBeVisible()
+  await expect(key).toHaveCount(0)
+  await expect(link).toHaveCount(0)
+  expect((await p.request.get(url)).status()).toBe(404)
   expect((await rpc('tools/list')).status()).toBe(403)
 })
 
@@ -116,6 +128,9 @@ test('默认授权可起草，关闭 AI 对话仍能核对并确认，重复请�
   const doc = await (await p.request.get(url)).text()
   const token = doc.match(/st_[A-Z2-7]{40,}/)?.[0]
   expect(!!token).toBeTruthy()
+  await button(p, '完成并隐藏密钥和链接').click()
+  await expect(p.getByLabel('连接密钥', { exact: true })).toHaveCount(0)
+  await expect(p.getByLabel('安装提示词')).toHaveCount(0)
   async function rpc(method: string, params = {}) {
     const response = await p.request.post('/mcp', {
       headers: { Authorization: 'Bearer ' + token },
@@ -125,7 +140,7 @@ test('默认授权可起草，关闭 AI 对话仍能核对并确认，重复请�
     return response.json()
   }
   const init = await rpc('initialize', { protocolVersion: '2025-11-25' })
-  expect(init.result.serverInfo.version).toBe('0.2.3-bata')
+  expect(init.result.serverInfo.version).toBe('0.2.4')
   const tools = (await rpc('tools/list')).result.tools.map((t: { name: string }) => t.name)
   expect(tools).toContain('entry_prepare')
   expect(tools).not.toContain('entry_record')

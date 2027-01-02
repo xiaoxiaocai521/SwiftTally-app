@@ -1,0 +1,110 @@
+:root {
+  color-scheme: light;
+  font:
+    16px/1.6 -apple-system,
+    BlinkMacSystemFont,
+    'Microsoft YaHei',
+    sans-serif;
+  color: #242e2b;
+  background: #fcfaf3;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+}
+main {
+  width: min(100%, 480px);
+  margin: auto;
+  padding: max(20px, env(safe-area-inset-top)) 16px 32px;
+}
+header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #116653;
+  font-weight: 700;
+  margin: 10px 4px 22px;
+}
+section {
+  border: 1px solid #e4e8de;
+  padding: clamp(16px, 5vw, 26px);
+  border-radius: 24px;
+  background: white;
+  box-shadow: 0 3px 10px #213b2910;
+}
+h1 {
+  font-size: 1.45rem;
+  margin: 0;
+}
+p,
+footer {
+  font-size: 0.9rem;
+  color: #596961;
+}
+label {
+  display: block;
+  min-width: 0;
+  margin-bottom: 14px;
+  font-size: 0.92rem;
+}
+select,
+input,
+button,
+a {
+  display: block;
+  width: 100%;
+  min-height: 46px;
+  min-width: 0;
+  margin-top: 6px;
+  padding: 10px 12px;
+  border-radius: 13px;
+  font: inherit;
+  color: inherit;
+  background: white;
+  border: 1px solid #dce3db;
+  font-size: 1rem;
+}
+input[type='datetime-local'] {
+  appearance: none;
+}
+button,
+a {
+  text-align: center;
+  font-weight: 650;
+  cursor: pointer;
+}
+button {
+  background: #116653;
+  color: #fff;
+  border-color: #116653;
+}
+button:disabled {
+  opacity: 0.6;
+}
+a {
+  color: #116653;
+  background: #ddf0e6;
+  border-color: #ddf0e6;
+  text-decoration: none;
+}
+:focus-visible {
+  outline: 3px solid #dba045;
+  outline-offset: 3px;
+}
+.row {
+  display: grid;
+  grid-template-columns: minmax(92px, 1fr) 1.7fr;
+  gap: 10px;
+}
+#result {
+  color: #116653;
+  font-weight: 600;
+}
+#result[data-error] {
+  color: #9e3929;
+}
+footer {
+  padding: 15px 8px;
+}

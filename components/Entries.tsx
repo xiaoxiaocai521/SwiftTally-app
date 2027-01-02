@@ -7,11 +7,13 @@ import {
   dailyTotals,
   id,
   income,
+  incoming,
   isBack,
   left,
   movement,
   raw,
   sum,
+  transfer,
   together,
   types,
   type Kind,
@@ -19,12 +21,32 @@ import {
 } from '@/lib/ledger'
 import { CalendarDays, DateField, DayAmounts } from './Calendar'
 import { useApp } from './context'
-import { DaysList, Empty, EntryRow, Field, Form, Info, Modal, Segment } from './UI'
+import { DaysList, Empty, EntryRow, Field, Form, Info, Mark, Modal, Segment } from './UI'
 import { exportCsv } from './Csv'
 import * as api from '@/lib/api'
-import { postItem, restoreItem, voidItem, readHistory } from '@/lib/remote'
+import {
+  postItem,
+  restoreItem,
+  voidItem,
+  readHistory,
+  fromApiKind,
+  fromApiTime,
+  type Index,
+} from '@/lib/remote'
+import {
+  monthWindow,
+  searchQuery,
+  searchRanges,
+  searchSources,
+  type EntrySearch,
+  type SearchRange,
+} from '@/lib/search'
 export function Entries() {
-  const { book, filters, open, report: r, month, setMonth, money, hidden, go } = useApp()
+  const { book, filters, open, report: r, month, setMonth, money, hidden, go, index } = useApp()
+  const [range, setRange] = useState<SearchRange>('本月')
+  const [custom, setCustom] = useState(() => monthWindow(month, 3))
+  const cross = range !== '本月'
+  const { from, through } = range === '自定义' ? custom : monthWindow(month, range === '本月' ? 1 : 3)
   const [keyword, setKeyword] = useState(''),
     [cat, setCat] = useState(filters.category || ''),
     [account, setAccount] = useState(filters.account || ''),
@@ -38,23 +60,34 @@ export function Entries() {
   const day = selectedDay.startsWith(month) ? selectedDay : ''
   const [show, setShow] = useState(Boolean(cat || account || kind))
   const search = keyword.trim().toLowerCase()
+  const query = useMemo(
+    () =>
+      searchQuery(
+        { from, through, keyword, category: cat, kind, account, source, min, max, sort },
+        index.accountId,
+      ),
+    [from, through, keyword, cat, kind, account, source, min, max, sort, index.accountId],
+  )
+  const invalid = typeof query === 'string'
   const rows = useMemo(
     () =>
-      r.rows.filter(
-        (e) =>
-          (!search ||
-            [e.title, e.category, e.tags, e.note, e.channel, e.id]
-              .join(' ')
-              .toLowerCase()
-              .includes(search)) &&
-          (!cat || e.category === cat) &&
-          (!account || account === e.account || account === e.to) &&
-          (!kind || e.kind === kind) &&
-          (!min || e.amount >= Math.round(+min * 100)) &&
-          (!max || e.amount <= Math.round(+max * 100)) &&
-          (!source || (e.source || '手记') === source),
-      ),
-    [r.rows, search, cat, account, kind, min, max, source],
+      cross || invalid
+        ? []
+        : r.rows.filter(
+            (e) =>
+              (!search ||
+                [e.title, e.category, e.tags, e.note, e.channel, e.id, e.origin]
+                  .join(' ')
+                  .toLowerCase()
+                  .includes(search)) &&
+              (!cat || e.category === cat) &&
+              (!account || account === e.account || account === e.to) &&
+              (!kind || e.kind === kind) &&
+              (!min || e.amount >= Math.round(+min * 100)) &&
+              (!max || e.amount <= Math.round(+max * 100)) &&
+              (!source || (e.source || '手记') === source),
+          ),
+    [r.rows, search, cat, account, kind, min, max, source, cross, invalid],
   )
   const visible = useMemo(() => (day ? rows.filter((e) => e.time.startsWith(day)) : rows), [rows, day])
   const ordered = useMemo(
@@ -63,7 +96,7 @@ export function Entries() {
   )
   const pageSize = 100
   const [page, setPage] = useState(0)
-  useEffect(() => setPage(0), [month, day, search, cat, account, kind, min, max, source, sort])
+  useEffect(() => setPage(0), [month, day, search, cat, account, kind, min, max, source, sort, range])
   const pages = Math.ceil(visible.length / pageSize)
   const current = Math.max(0, Math.min(page, pages - 1))
   const start = current * pageSize
@@ -89,20 +122,46 @@ export function Entries() {
               导入
             </button>
           )}
-          <button
-            className="link"
-            disabled={!visible.length || hidden}
-            onClick={() => exportCsv(visible, book.shared)}
-          >
-            <DownloadSimple />
-            导出
-          </button>
+          {!cross && (
+            <button
+              className="link"
+              disabled={!visible.length || hidden}
+              onClick={() => exportCsv(visible, book.shared)}
+            >
+              <DownloadSimple />
+              导出
+            </button>
+          )}
         </div>
       </div>
+      <Segment
+        values={[...searchRanges]}
+        current={range}
+        choose={(v) => {
+          if (v !== range) setDay('')
+          setRange(v as SearchRange)
+        }}
+      />
+      {range === '自定义' && (
+        <div className="grid gap-2 sm:grid-cols-2">
+          <DateField label="开始日期" value={from} onChange={(v) => setCustom({ ...custom, from: v })} />
+          <DateField
+            label="结束日期（含）"
+            value={through}
+            onChange={(v) => setCustom({ ...custom, through: v })}
+          />
+        </div>
+      )}
+      {range === '近三个月' && (
+        <small>
+          {from} 至 {through} · 含所选月份
+        </small>
+      )}
       <div className="flex gap-2">
         <input
           aria-label="搜索流水"
-          placeholder="搜索商户、分类、备注或标签"
+          maxLength={128}
+          placeholder="搜索商户、分类、备注、标签或编号"
           value={keyword}
           onChange={(e) => setKeyword(e.target.value)}
         />
@@ -115,8 +174,18 @@ export function Entries() {
         <div className="grid grid-cols-2 gap-3">
           {[
             [kind, setKind, '全部类型', types],
-            [cat, setCat, '全部分类', Array.from(new Set(r.rows.map((e) => e.category).filter(Boolean)))],
-            [source, setSource, '全部来源', Array.from(new Set(r.rows.map((e) => e.source || '手记')))],
+            [
+              cat,
+              setCat,
+              '全部分类',
+              Array.from(
+                new Set([
+                  ...index.categories.map((c) => c.name),
+                  ...r.rows.map((e) => e.category).filter(Boolean),
+                ]),
+              ),
+            ],
+            [source, setSource, '全部来源', Object.keys(searchSources)],
             [account, setAccount, '全部账户', book.accounts.map((a) => a.name)],
           ]
             .slice(0, book.shared ? 3 : 4)
@@ -138,7 +207,9 @@ export function Entries() {
             min="0"
             placeholder="最低金额"
             aria-label="最低金额"
-            value={min}
+            step="0.01"
+            disabled={hidden}
+            value={hidden ? '' : min}
             onChange={(e) => setMin(e.target.value)}
           />
           <input
@@ -146,7 +217,9 @@ export function Entries() {
             min="0"
             placeholder="最高金额"
             aria-label="最高金额"
-            value={max}
+            step="0.01"
+            disabled={hidden}
+            value={hidden ? '' : max}
             onChange={(e) => setMax(e.target.value)}
           />
           <label className="flex items-center gap-2">
@@ -158,124 +231,303 @@ export function Entries() {
           </button>
         </div>
       )}
-      <Segment values={['列表', '日历']} current={view} choose={setView} />
-      {book.shared && (
-        <button className="link" onClick={() => go('calendar', { day })}>
-          打开情侣日历 · 节日与计划
-        </button>
-      )}
-      {view === '日历' && (
-        <CalendarDays
-          month={month}
-          changeMonth={setMonth}
-          showMonths={() => open({ kind: 'month' })}
-          selected={day}
-          select={(d) => setDay(day === d ? '' : d)}
-          detail={(d) => {
-            const bill = r.bills.some((b) => b.due === d)
-            return (
-              <>
-                {bill && <i className="dueDot" aria-label="待缴账单" role="img" />}
-                <DayAmounts totals={byDay.get(d)} />
-              </>
-            )
-          }}
+      {typeof query === 'string' ? (
+        <p className="error" role="alert">
+          {query}
+        </p>
+      ) : cross ? (
+        <SearchResults
+          key={JSON.stringify([index.selfId, index.bookId, index.bookSeq, query])}
+          query={query}
+          clear={clear}
         />
-      )}
-      {day && (
-        <button className="link" onClick={() => setDay('')}>
-          {day} · 查看整月
-        </button>
-      )}
-      {r.bills
-        .filter((b) => b.due === day)
-        .map((b) => (
-          <button key={b.key} className="soft" onClick={() => open({ kind: 'bill', bill: b })}>
-            {b.name} 待缴 {money(b.left)}
-          </button>
-        ))}
-      <small>
-        共 {visible.length} 笔　净支出 {money(sum(visible, cost))}　收入 {money(sum(visible, income))}
-      </small>
-      {visible.length ? (
-        sort ? (
-          <div>
-            {ordered.slice(start, start + pageSize).map((e) => (
-              <EntryRow key={e.id} e={e} />
-            ))}
-          </div>
-        ) : (
-          <DaysList rows={visible} start={start} limit={pageSize} />
-        )
       ) : (
-        <Empty
-          title={day ? '这天还没有记录' : '没有符合条件的流水'}
-          action={r.rows.length ? '清除条件' : '记第一笔'}
-          onClick={() =>
-            r.rows.length ? clear() : open({ kind: 'new', draft: day ? { time: day + 'T12:00' } : undefined })
-          }
-        />
-      )}
-      {pages > 1 && (
-        <div className="between">
-          <button
-            className="soft"
-            disabled={!current}
-            onClick={() => {
-              setPage(current - 1)
-              window.scrollTo(0, 0)
-            }}
-          >
-            上一页
-          </button>
+        <>
+          <Segment values={['列表', '日历']} current={view} choose={setView} />
+          {book.shared && (
+            <button className="link" onClick={() => go('calendar', { day })}>
+              打开情侣日历 · 节日与计划
+            </button>
+          )}
+          {view === '日历' && (
+            <CalendarDays
+              month={month}
+              changeMonth={setMonth}
+              showMonths={() => open({ kind: 'month' })}
+              selected={day}
+              select={(d) => setDay(day === d ? '' : d)}
+              detail={(d) => {
+                const bill = r.bills.some((b) => b.due === d)
+                return (
+                  <>
+                    {bill && <i className="dueDot" aria-label="待缴账单" role="img" />}
+                    <DayAmounts totals={byDay.get(d)} />
+                  </>
+                )
+              }}
+            />
+          )}
+          {day && (
+            <button className="link" onClick={() => setDay('')}>
+              {day} · 查看整月
+            </button>
+          )}
+          {r.bills
+            .filter((b) => b.due === day)
+            .map((b) => (
+              <button key={b.key} className="soft" onClick={() => open({ kind: 'bill', bill: b })}>
+                {b.name} 待缴 {money(b.left)}
+              </button>
+            ))}
           <small>
-            第 {current + 1} / {pages} 页
+            共 {visible.length} 笔　净支出 {money(sum(visible, cost))}　收入 {money(sum(visible, income))}
           </small>
-          <button
-            className="soft"
-            disabled={current + 1 >= pages}
-            onClick={() => {
-              setPage(current + 1)
-              window.scrollTo(0, 0)
-            }}
-          >
-            下一页
-          </button>
-        </div>
+          {visible.length ? (
+            sort ? (
+              <div>
+                {ordered.slice(start, start + pageSize).map((e) => (
+                  <EntryRow key={e.id} e={e} />
+                ))}
+              </div>
+            ) : (
+              <DaysList rows={visible} start={start} limit={pageSize} />
+            )
+          ) : (
+            <Empty
+              title={day ? '这天还没有记录' : '没有符合条件的流水'}
+              action={r.rows.length ? '清除条件' : '记第一笔'}
+              onClick={() =>
+                r.rows.length
+                  ? clear()
+                  : open({ kind: 'new', draft: day ? { time: day + 'T12:00' } : undefined })
+              }
+            />
+          )}
+          {pages > 1 && (
+            <div className="between">
+              <button
+                className="soft"
+                disabled={!current}
+                onClick={() => {
+                  setPage(current - 1)
+                  window.scrollTo(0, 0)
+                }}
+              >
+                上一页
+              </button>
+              <small>
+                第 {current + 1} / {pages} 页
+              </small>
+              <button
+                className="soft"
+                disabled={current + 1 >= pages}
+                onClick={() => {
+                  setPage(current + 1)
+                  window.scrollTo(0, 0)
+                }}
+              >
+                下一页
+              </button>
+            </div>
+          )}
+        </>
       )}
     </section>
   )
 }
-export function Detail({ id: entryId }: { id: string }) {
+
+// 搜索页只保存本页的只读快照，不把旧月份的版本号、流水和分摊写入当前账本。
+function searchItem(row: api.Entry, index: Index): Entry {
+  const d = row.data
+  const kind = fromApiKind(String(d.kind || row.kind))
+  const category = index.names.category[String(d.category_id)] || ''
+  const split = row.splits?.find((s) => (s.member_user_id || s.member_id) === index.selfId)
+  return {
+    id: row.id,
+    time: fromApiTime(String(d.occurred_at)),
+    title: String(d.merchant || category || kind),
+    amount: Number(d.amount_minor),
+    kind,
+    account: index.names.account[String(d.account_id)] || '',
+    to: index.names.account[String(d.to_account_id)],
+    origin: d.origin_id ? String(d.origin_id) : undefined,
+    paid: split?.paid_minor,
+    share: split?.share_minor,
+    disputed: row.disputed || row.status === 'disputed',
+    category,
+  }
+}
+
+function SearchResults({ query, clear }: { query: EntrySearch; clear: () => void }) {
+  const { book, index, hidden, money } = useApp()
+  const [cursors, setCursors] = useState<string[]>([])
+  const [result, setResult] = useState<api.Page<api.Entry>>()
+  const [error, setError] = useState('')
+  const [retry, setRetry] = useState(0)
+  const [detail, setDetail] = useState('')
+  const top = useRef<HTMLDivElement>(null)
+  const cursor = cursors.at(-1)
+  useEffect(() => {
+    const controller = new AbortController()
+    // 键入期间合并请求。筛选变化、换本或离开页面时不能回填旧结果。
+    const timer = window.setTimeout(
+      async () => {
+        try {
+          const page = await api.entries.list(index.bookId, { ...query, cursor }, controller.signal)
+          if (!controller.signal.aborted) setResult(page)
+        } catch (err) {
+          if (!controller.signal.aborted) setError(api.isApiError(err) ? err.message : '读取流水失败，请重试')
+        }
+      },
+      cursor ? 0 : 220,
+    )
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [index.bookId, query, cursor, retry])
+  function navigate(next: string[]) {
+    setResult(undefined)
+    setError('')
+    setCursors(next)
+    setRetry((v) => v + 1)
+    top.current?.scrollIntoView({ block: 'start' })
+  }
+  const rows = result?.items.map((e) => searchItem(e, index)) ?? []
+  return (
+    <div ref={top} className="stack scroll-mt-24">
+      {error ? (
+        <div role="alert" className="notice">
+          {error}
+          <button className="link" onClick={() => navigate(cursors)}>
+            重试
+          </button>
+          {cursor && (
+            <button className="link" onClick={() => navigate([])}>
+              回到首页
+            </button>
+          )}
+        </div>
+      ) : !result ? (
+        <p role="status">正在查询流水…</p>
+      ) : rows.length || cursor ? (
+        <>
+          <div className="between flex-wrap gap-1">
+            <small role="status">
+              {cursor || result.next_cursor ? '本页' : '共'} {rows.length} 笔　净支出 {money(sum(rows, cost))}
+              　收入 {money(sum(rows, income))}
+            </small>
+            <button
+              className="link"
+              disabled={hidden || !rows.length}
+              onClick={() => exportCsv(rows, book.shared)}
+            >
+              <DownloadSimple />
+              导出本页
+            </button>
+          </div>
+          <div>
+            {rows.map((e) => (
+              <button className="entry" key={e.id} onClick={() => setDetail(e.id)}>
+                <Mark name={isBack(e) ? e.kind : e.category || e.kind} />
+                <span className="entrytext">
+                  <span className="min-w-0">
+                    <strong className="block truncate">
+                      {e.title}
+                      {e.disputed && ' · 有异议'}
+                    </strong>
+                    <small className="block truncate">
+                      {e.time.slice(0, 10)} · {e.kind} {e.account}
+                    </small>
+                  </span>
+                  <b
+                    className={
+                      'money ' + (incoming(e.kind) ? 'text-green' : transfer(e.kind) ? 'text-muted' : '')
+                    }
+                  >
+                    {!hidden && !transfer(e.kind) && (incoming(e.kind) ? '+' : '−')}
+                    {money(e.amount)}
+                  </b>
+                </span>
+              </button>
+            ))}
+          </div>
+          {(cursor || result.next_cursor) && (
+            <div className="between">
+              <button className="soft" disabled={!cursor} onClick={() => navigate(cursors.slice(0, -1))}>
+                上一页
+              </button>
+              <small>第 {cursors.length + 1} 页</small>
+              <button
+                className="soft"
+                disabled={!result.next_cursor}
+                onClick={() => navigate([...cursors, result.next_cursor!])}
+              >
+                下一页
+              </button>
+            </div>
+          )}
+        </>
+      ) : (
+        <Empty title="该时段内没有符合条件的流水" action="清空筛选条件" onClick={clear} />
+      )}
+      {detail && <Detail key={detail} id={detail} inspect={setDetail} />}
+    </div>
+  )
+}
+
+export function Detail({ id: entryId, inspect }: { id: string; inspect?: (id: string) => void }) {
   const { book, now, open, close, money, hidden, index, act, setMonth } = useApp()
-  const [related, setRelated] = useState<Entry[] | null>()
+  const [history, setHistory] = useState<Entry[] | null>()
+  const [retry, setRetry] = useState(0)
+  const dismiss = inspect ? () => inspect('') : close
   useEffect(() => {
     const controller = new AbortController()
     readHistory(index, entryId, controller.signal)
       .then((rows) => {
-        if (!controller.signal.aborted) setRelated(rows.filter((e) => !e.status && e.id !== entryId))
+        if (!controller.signal.aborted) setHistory(rows)
       })
       .catch(() => {
-        if (!controller.signal.aborted) setRelated(null)
+        if (!controller.signal.aborted) setHistory(null)
       })
     return () => controller.abort()
-  }, [index, entryId])
-  const found = book.entries.find((r) => r.id === entryId)
+  }, [index, entryId, retry])
+  const found = (inspect ? history : book.entries)?.find((r) => r.id === entryId)
   const [confirm, setConfirm] = useState(false)
   const [refund, setRefund] = useState(false)
   const refundIntent = useRef<{ payload: string; key: string } | null>(null)
+  if (inspect && !history) {
+    return (
+      <Modal title="流水详情" onClose={dismiss}>
+        {history === null ? (
+          <button
+            className="link"
+            onClick={() => {
+              setHistory(undefined)
+              setRetry((v) => v + 1)
+            }}
+          >
+            读取详情失败，点击重试
+          </button>
+        ) : (
+          <p role="status">正在读取流水详情…</p>
+        )}
+      </Modal>
+    )
+  }
   // 流水可能刚被作废或移到别的账本，此时本地已查不到，提示后关闭而不是崩溃
   if (!found) {
     return (
-      <Modal title="流水详情">
+      <Modal title="流水详情" onClose={dismiss}>
         <p className="notice">这笔流水已不在当前账本，可能已作废或被移除。</p>
-        <button className="primary" onClick={close}>
+        <button className="primary" onClick={dismiss}>
           关闭
         </button>
       </Modal>
     )
   }
   const e = found
+  const related = history === null ? null : history?.filter((x) => !x.status && x.id !== entryId)
   const linked = related ?? book.entries.filter((x) => !x.status && (x.origin === e.id || e.origin === x.id))
   const remaining = left({ ...book, entries: linked }, e),
     shared = book.shared
@@ -347,7 +599,7 @@ export function Detail({ id: entryId }: { id: string }) {
       </Modal>
     )
   return (
-    <Modal title="流水详情">
+    <Modal title="流水详情" onClose={dismiss}>
       <div className="stack">
         <div className="text-center">
           <h2>{e.title}</h2>
@@ -398,6 +650,7 @@ export function Detail({ id: entryId }: { id: string }) {
             key={x.id}
             className="link"
             onClick={() => {
+              if (inspect) return inspect(x.id)
               setMonth(x.time.slice(0, 7))
               open({ kind: 'detail', id: x.id })
             }}
@@ -413,7 +666,7 @@ export function Detail({ id: entryId }: { id: string }) {
                 <Info label={v.time.replace('T', ' ')}>
                   {v.title} {money(v.amount)}
                 </Info>
-                {!shared && !v.status && (
+                {!inspect && !shared && !v.status && (
                   <button
                     className="link"
                     onClick={async () => {
@@ -434,7 +687,20 @@ export function Detail({ id: entryId }: { id: string }) {
             ))}
           </details>
         )}
-        {!book.archived &&
+        {inspect && (
+          <button
+            className="soft"
+            onClick={() => {
+              dismiss()
+              setMonth(e.time.slice(0, 7))
+              open({ kind: 'detail', id: e.id })
+            }}
+          >
+            前往 {e.time.slice(0, 7)} 查看{!hidden && !book.archived ? '与处理' : ''}
+          </button>
+        )}
+        {!inspect &&
+          !book.archived &&
           !hidden &&
           (e.status ? (
             <p className="notice">{e.status === '已作废' ? '这笔流水已作废。' : '请在消息中心处理待办。'}</p>

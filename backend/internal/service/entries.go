@@ -17,6 +17,7 @@ import (
 // 的联合类型。此处用单一结构体承载并按 kind 分派，未声明字段在解码层拒绝。
 type EntryInput struct {
 	FromMCP     bool   `json:"-"`
+	FromImport  bool   `json:"-"`
 	Kind        string `json:"kind"`
 	AmountMinor int64  `json:"amount_minor"`
 	Currency    string `json:"currency"`
@@ -55,6 +56,16 @@ type EntryInput struct {
 
 	// 共同本分摊
 	Splits []SplitInput `json:"splits,omitempty"`
+}
+
+func (in EntryInput) source() string {
+	if in.FromImport {
+		return "import"
+	}
+	if in.FromMCP {
+		return "mcp"
+	}
+	return "web"
 }
 
 // GoalUse 是随流水声明的专项使用。
@@ -108,16 +119,6 @@ type Impact struct {
 func (l *Ledger) PostEntry(ctx context.Context, c Context, in EntryInput,
 	idempotencyScope store.IdempotencyScope, method, path, query, payloadHash string) (*Receipt, *domain.AppError) {
 
-	// 校验基础字段
-	if appErr := validateEntryInput(&in); appErr != nil {
-		return nil, appErr
-	}
-	occurredAt, err := store.ParseTime(in.OccurredAt)
-	if err != nil {
-		return nil, domain.ErrValidation("occurred_at 须为 RFC 3339 带偏移的时间戳").
-			WithField("/occurred_at", "FORMAT", "时间戳格式错误")
-	}
-
 	tx, txErr := l.db.BeginLedgerTx(ctx, c.BookID, c.UserID)
 	if txErr != nil {
 		return nil, domain.NewError(domain.CodeTemporary, "开启事务失败")
@@ -144,7 +145,31 @@ func (l *Ledger) PostEntry(ctx context.Context, c Context, in EntryInput,
 		return nil, domain.NewError(domain.CodeTemporary, "锁定账本失败")
 	}
 
-	// 按 kind 分派
+	receipt, appErr := l.PostEntryInTx(ctx, tx, c, in)
+	if appErr != nil {
+		return nil, appErr
+	}
+	respBytes, _ := marshalJSON(receipt)
+	if err := tx.FinishIdempotency(ctx, idempotencyScope, 201, respBytes, receipt.ID); err != nil {
+		return nil, domain.NewError(domain.CodeTemporary, "记录幂等结果失败")
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, domain.NewError(domain.CodeTemporary, "提交事务失败")
+	}
+	return receipt, nil
+}
+
+// PostEntryInTx 供普通记账和导入共用；调用方先锁账本，提交时一并写入幂等回执或导入行。
+func (l *Ledger) PostEntryInTx(ctx context.Context, tx *store.Tx, c Context, in EntryInput) (*Receipt, *domain.AppError) {
+	if appErr := validateEntryInput(&in); appErr != nil {
+		return nil, appErr
+	}
+	occurredAt, err := store.ParseTime(in.OccurredAt)
+	if err != nil {
+		return nil, domain.ErrValidation("occurred_at 须为 RFC 3339 带偏移的时间戳").
+			WithField("/occurred_at", "FORMAT", "时间戳格式错误")
+	}
+	var appErr *domain.AppError
 	var receipt *Receipt
 	switch in.Kind {
 	case "expense", "income":
@@ -162,7 +187,6 @@ func (l *Ledger) PostEntry(ctx context.Context, c Context, in EntryInput,
 			WithField("/kind", "ENUM", "kind 须为契约列出的取值")
 	}
 	if appErr != nil {
-		_ = tx.FailIdempotency(ctx, idempotencyScope)
 		return nil, appErr
 	}
 	if in.Planner != nil {
@@ -190,15 +214,6 @@ func (l *Ledger) PostEntry(ctx context.Context, c Context, in EntryInput,
 		"book_id": c.BookID, "entry_id": receipt.ID, "book_seq": seq,
 	})
 
-	// 记录幂等结果
-	respBytes, _ := marshalJSON(receipt)
-	if err := tx.FinishIdempotency(ctx, idempotencyScope, 201, respBytes, receipt.ID); err != nil {
-		return nil, domain.NewError(domain.CodeTemporary, "记录幂等结果失败")
-	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, domain.NewError(domain.CodeTemporary, "提交事务失败")
-	}
 	return receipt, nil
 }
 
@@ -296,17 +311,13 @@ func (l *Ledger) postSpendOrEarn(ctx context.Context, tx *store.Tx, c Context,
 			return nil, domain.NewError(domain.CodeTemporary, "设置分类失败")
 		}
 	}
-	source := "web"
-	if in.FromMCP {
-		source = "mcp"
-	}
 	// 写流水与版本
 	entryID := store.NewID("ent")
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO entries (id, book_id, kind, status, current_version, source,
 		                      created_at, created_by, version)
 		 VALUES (?, ?, ?, 'posted', 1, ?, ?, ?, 1)`,
-		entryID, c.BookID, in.Kind, source, store.Now(), c.UserID); err != nil {
+		entryID, c.BookID, in.Kind, in.source(), store.Now(), c.UserID); err != nil {
 		return nil, domain.NewError(domain.CodeTemporary, "写流水失败")
 	}
 
@@ -506,8 +517,8 @@ func (l *Ledger) postTransfer(ctx context.Context, tx *store.Tx, c Context,
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO entries (id, book_id, kind, status, current_version, source,
 		                      created_at, created_by, version)
-		 VALUES (?, ?, 'transfer', 'posted', 1, 'web', ?, ?, 1)`,
-		entryID, c.BookID, store.Now(), c.UserID); err != nil {
+		 VALUES (?, ?, 'transfer', 'posted', 1, ?, ?, ?, 1)`,
+		entryID, c.BookID, in.source(), store.Now(), c.UserID); err != nil {
 		return nil, domain.NewError(domain.CodeTemporary, "写流水失败")
 	}
 
